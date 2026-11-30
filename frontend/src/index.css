@@ -40,3 +40,6 @@ textarea.input{resize:vertical;min-height:4.5rem}
 .pub{display:inline-flex;align-items:center;gap:.35rem;font-size:12px;font-weight:600}
 .pub i{width:7px;height:7px;border-radius:50%;display:inline-block}
 .chip-id{color:var(--txt);border-color:#3a3a3f;background:var(--panel2)}
+
+.btn-pub{display:inline-flex;align-items:center;gap:.4rem}.btn-pub i{width:7px;height:7px;border-radius:50%;display:inline-block}.btn-pub:hover:not(:disabled){background:var(--panel2)}
+.chip-add{cursor:pointer;background:transparent;border-style:dashed;padding:.15rem .6rem;line-height:1.2}.chip-add:hover{color:var(--txt);border-color:var(--red)}
