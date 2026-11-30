@@ -46,6 +46,12 @@ class HistoryEntry(BaseModel):
     new_value: Optional[str] = None
     action: str  # 'created', 'updated', 'deleted'
 
+class Identity(BaseModel):
+    name: str
+    version: Optional[str] = None
+    current: bool = False
+    definition: Optional[str] = None
+
 class DictionaryEntry(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     english_term: str
@@ -55,6 +61,7 @@ class DictionaryEntry(BaseModel):
     comic_universe: Optional[str] = None  # Universo (MCU, DC Universe, etc.)
     secret_identity: Optional[str] = None  # Identidade secreta/versão (ex: "Hank Pym", "Scott Lang")
     character_version: Optional[str] = None  # Versão do personagem (ex: "Primeira encarnação", "Versão Ultimate")
+    identities: Optional[List[Identity]] = None
     definition: Optional[str] = None
     examples: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -70,6 +77,7 @@ class DictionaryEntryCreate(BaseModel):
     comic_universe: Optional[str] = None
     secret_identity: Optional[str] = None
     character_version: Optional[str] = None
+    identities: Optional[List[Identity]] = None
     definition: Optional[str] = None
     examples: Optional[str] = None
 
@@ -81,6 +89,7 @@ class DictionaryEntryUpdate(BaseModel):
     comic_universe: Optional[str] = None
     secret_identity: Optional[str] = None
     character_version: Optional[str] = None
+    identities: Optional[List[Identity]] = None
     definition: Optional[str] = None
     examples: Optional[str] = None
 
@@ -138,6 +147,42 @@ async def find_duplicate(d, exclude_id=None):
 
 DUP_MSG = "Já existe um termo '{}' com a mesma editora, universo, identidade e versão. Para criar outra versão, diferencie a identidade secreta ou a versão do personagem."
 
+ALLOWED_PUBLISHERS = ["Marvel", "DC", "Image", "Boom Studios", "Dark Horse", "Outros"]
+ALLOWED_CATEGORIES = ["Personagens", "Lugares", "Itens e Equipamentos", "Grupos e Organizações", "Poderes e Habilidades",
+                      "Espécies e Criaturas", "Tecnologia e Ciência", "Eventos e Fenômenos", "Conceitos e Terminologia", "Documentos e Idiomas"]
+
+def check_fixed(d, existing=None):
+    """Editora e categoria só aceitam as listas fixas. Valores antigos já gravados continuam editáveis até serem reorganizados."""
+    for field, allowed, label in (("publisher", ALLOWED_PUBLISHERS, "Editora"), ("category", ALLOWED_CATEGORIES, "Categoria")):
+        v = d.get(field)
+        if v and v not in allowed and (existing is None or existing.get(field) != v):
+            raise HTTPException(status_code=400, detail=f"{label} inválida: '{v}'. Escolha uma das opções da lista.")
+
+def clean_identities(lst):
+    """Remove linhas vazias e garante no máximo UMA identidade marcada como atual."""
+    out, seen = [], False
+    for i in lst or []:
+        name = (i.get("name") or "").strip()
+        if not name:
+            continue
+        cur = bool(i.get("current")) and not seen
+        seen = seen or cur
+        out.append({"name": name, "version": (i.get("version") or "").strip() or None, "current": cur,
+                    "definition": (i.get("definition") or "").strip() or None})
+    return out or None
+
+def fmt_value(field, v):
+    if v is None:
+        return None
+    if field == "identities":
+        return " | ".join(("★ " if i.get("current") else "") + i["name"] + (f" → {i['version']}" if i.get("version") else "") + (f" — {i['definition'][:80]}" if i.get("definition") else "") for i in v)
+    return str(v)
+
+class RemapRequest(BaseModel):
+    field: str
+    old: Optional[str] = None
+    new: str
+
 # Dictionary routes
 @api_router.get("/")
 async def root():
@@ -148,7 +193,11 @@ async def create_entry(entry: DictionaryEntryCreate):
     """Create a new dictionary entry"""
     try:
         entry_dict = entry.dict()
-        
+        check_fixed(entry_dict)
+        entry_dict["identities"] = clean_identities(entry_dict.get("identities"))
+        if entry_dict["identities"]:
+            entry_dict["secret_identity"] = " / ".join(i["name"] for i in entry_dict["identities"])
+
         # Add initial history and version
         entry_dict["history"] = [create_history_entry("created")]
         entry_dict["version"] = 1
@@ -165,6 +214,20 @@ async def create_entry(entry: DictionaryEntryCreate):
         if isinstance(e, HTTPException):
             raise e
         raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/dictionary/remap")
+async def remap_values(req: RemapRequest):
+    """Troca em lote um valor antigo de editora/categoria por um valor da lista fixa (registra no histórico)."""
+    allowed = {"publisher": ALLOWED_PUBLISHERS, "category": ALLOWED_CATEGORIES}
+    if req.field not in allowed or req.new not in allowed[req.field]:
+        raise HTTPException(status_code=400, detail="Campo ou valor inválido")
+    match = req.old if req.old else {"$in": [None, ""]}
+    res = await db.dictionary_entries.update_many(
+        {**ND, req.field: match},
+        {"$set": {req.field: req.new, "updated_at": datetime.now(timezone.utc).isoformat()},
+         "$inc": {"version": 1},
+         "$push": {"history": create_history_entry("updated", field=req.field, old_value=req.old or None, new_value=req.new)}})
+    return {"updated": res.modified_count}
 
 async def _group_count(field, key):
     pipe = [{"$match": {**ND, field: {"$nin": [None, ""]}}},
@@ -315,6 +378,10 @@ async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate):
         
         # Prepare update data and track changes
         update_data = entry_update.dict(exclude_unset=True)
+        check_fixed(update_data, existing_entry)
+        if "identities" in update_data:
+            update_data["identities"] = clean_identities(update_data["identities"])
+            update_data["secret_identity"] = " / ".join(i["name"] for i in update_data["identities"] or []) or None
         for req in ("english_term", "portuguese_translation"):
             if req in update_data and not (update_data[req] or "").strip():
                 raise HTTPException(status_code=400, detail="Termo em inglês e tradução não podem ficar vazios")
@@ -331,8 +398,8 @@ async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate):
                     history_entries.append(create_history_entry(
                         action="updated",
                         field=field,
-                        old_value=str(old_value) if old_value is not None else None,
-                        new_value=str(new_value) if new_value is not None else None
+                        old_value=fmt_value(field, old_value),
+                        new_value=fmt_value(field, new_value)
                     ))
             
             # Update timestamp and version
