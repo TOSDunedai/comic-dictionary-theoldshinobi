@@ -14,7 +14,6 @@ import asyncio
 
 
 ROOT_DIR = Path(__file__).parent
-from notion_client import Client
 import json
 
 # Load environment variables
@@ -31,9 +30,6 @@ db_name = os.getenv('DB_NAME', 'comic_dictionary')
 client = AsyncIOMotorClient(mongo_url)
 db = client[db_name]
 
-# Notion client
-notion_token = os.environ.get('NOTION_TOKEN')
-notion = Client(auth=notion_token) if notion_token else None
 
 # Create the main app without a prefix
 app = FastAPI(title="English-Portuguese Dictionary API", version="1.0.0")
@@ -65,7 +61,6 @@ class DictionaryEntry(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     history: List[HistoryEntry] = Field(default_factory=list)
     version: int = Field(default=1)
-    notion_page_id: Optional[str] = None
 
 class DictionaryEntryCreate(BaseModel):
     english_term: str
@@ -409,246 +404,6 @@ async def delete_entry(entry_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-@api_router.get("/notion/databases")
-async def list_notion_databases():
-    """List available Notion databases"""
-    try:
-        if not notion:
-            raise HTTPException(status_code=400, detail="Notion integration not configured")
-        
-        response = notion.search(
-            filter={"object": "database"}
-        )
-        
-        databases = []
-        for db in response.get("results", []):
-            databases.append({
-                "id": db["id"],
-                "title": db.get("title", [{}])[0].get("plain_text", "Untitled") if db.get("title") else "Untitled",
-                "url": db.get("url", ""),
-                "created_time": db.get("created_time", ""),
-                "last_edited_time": db.get("last_edited_time", "")
-            })
-        
-        return {"databases": databases}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error accessing Notion: {str(e)}")
-
-@api_router.post("/notion/sync-from/{database_id}")
-async def sync_from_notion(database_id: str):
-    """Sync terms from a Notion database to our dictionary"""
-    try:
-        if not notion:
-            raise HTTPException(status_code=400, detail="Notion integration not configured")
-        
-        # Query the Notion database
-        response = notion.databases.query(database_id=database_id)
-        
-        synced_count = 0
-        errors = []
-        
-        for page in response.get("results", []):
-            try:
-                properties = page.get("properties", {})
-                
-                # Extract data from Notion page properties
-                english_term = ""
-                portuguese_translation = "" 
-                category = ""
-                publisher = ""
-                comic_universe = ""
-                definition = ""
-                examples = ""
-                
-                # Try to extract English term (common field names)
-                for field_name in ["English", "English Term", "Term", "Name", "Title"]:
-                    if field_name in properties:
-                        prop = properties[field_name]
-                        if prop["type"] == "title":
-                            english_term = prop["title"][0]["plain_text"] if prop["title"] else ""
-                        elif prop["type"] == "rich_text":
-                            english_term = prop["rich_text"][0]["plain_text"] if prop["rich_text"] else ""
-                        break
-                
-                # Try to extract Portuguese translation
-                for field_name in ["Portuguese", "Portuguese Translation", "Tradução", "Translation"]:
-                    if field_name in properties:
-                        prop = properties[field_name]
-                        if prop["type"] == "rich_text":
-                            portuguese_translation = prop["rich_text"][0]["plain_text"] if prop["rich_text"] else ""
-                        break
-                
-                # Try to extract category
-                for field_name in ["Category", "Categoria", "Type", "Tipo"]:
-                    if field_name in properties:
-                        prop = properties[field_name]
-                        if prop["type"] == "select" and prop["select"]:
-                            category = prop["select"]["name"]
-                        elif prop["type"] == "rich_text":
-                            category = prop["rich_text"][0]["plain_text"] if prop["rich_text"] else ""
-                        break
-                
-                # Try to extract publisher
-                for field_name in ["Publisher", "Editora", "Company"]:
-                    if field_name in properties:
-                        prop = properties[field_name]
-                        if prop["type"] == "select" and prop["select"]:
-                            publisher = prop["select"]["name"]
-                        elif prop["type"] == "rich_text":
-                            publisher = prop["rich_text"][0]["plain_text"] if prop["rich_text"] else ""
-                        break
-                
-                # Try to extract comic universe
-                for field_name in ["Universe", "Universo", "Comic Universe"]:
-                    if field_name in properties:
-                        prop = properties[field_name]
-                        if prop["type"] == "rich_text":
-                            comic_universe = prop["rich_text"][0]["plain_text"] if prop["rich_text"] else ""
-                        break
-                
-                # Try to extract definition
-                for field_name in ["Definition", "Definição", "Description", "Descrição"]:
-                    if field_name in properties:
-                        prop = properties[field_name]
-                        if prop["type"] == "rich_text":
-                            definition = prop["rich_text"][0]["plain_text"] if prop["rich_text"] else ""
-                        break
-                
-                # Try to extract examples
-                for field_name in ["Examples", "Exemplos", "Example", "Exemplo"]:
-                    if field_name in properties:
-                        prop = properties[field_name]
-                        if prop["type"] == "rich_text":
-                            examples = prop["rich_text"][0]["plain_text"] if prop["rich_text"] else ""
-                        break
-                
-                # Only create entry if we have both English and Portuguese terms
-                if english_term and portuguese_translation:
-                    # Check if term already exists
-                    existing = await db.dictionary_entries.find_one({
-                        "english_term": {"$regex": f"^{re.escape(english_term)}$", "$options": "i"}
-                    })
-                    
-                    if not existing:
-                        entry_data = {
-                            "english_term": english_term,
-                            "portuguese_translation": portuguese_translation,
-                            "category": category or None,
-                            "publisher": publisher or None,
-                            "comic_universe": comic_universe or None,
-                            "definition": definition or None,
-                            "examples": examples or None,
-                            "history": [create_history_entry("created", field="notion_sync")],
-                            "version": 1,
-                            "notion_page_id": page["id"]
-                        }
-                        
-                        entry_obj = DictionaryEntry(**entry_data)
-                        entry_dict = prepare_for_mongo(entry_obj.dict())
-                        
-                        await db.dictionary_entries.insert_one(entry_dict)
-                        synced_count += 1
-                
-                else:
-                    errors.append(f"Page {page['id']}: Missing English term or Portuguese translation")
-                    
-            except Exception as e:
-                errors.append(f"Page {page.get('id', 'unknown')}: {str(e)}")
-        
-        return {
-            "synced_count": synced_count,
-            "total_pages": len(response.get("results", [])),
-            "errors": errors[:10] if errors else []  # Limit to first 10 errors
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error syncing from Notion: {str(e)}")
-
-@api_router.post("/notion/sync-to/{database_id}")
-async def sync_to_notion(database_id: str):
-    """Sync our dictionary terms to a Notion database"""
-    try:
-        if not notion:
-            raise HTTPException(status_code=400, detail="Notion integration not configured")
-        
-        # Get all dictionary entries
-        cursor = db.dictionary_entries.find(ND)
-        entries_data = await cursor.to_list(length=None)
-        
-        synced_count = 0
-        errors = []
-        
-        for entry_data in entries_data:
-            try:
-                parsed_entry = parse_from_mongo(entry_data)
-                entry = DictionaryEntry(**parsed_entry)
-                
-                # Skip if already synced to Notion
-                if hasattr(entry, 'notion_page_id') and entry.notion_page_id:
-                    continue
-                
-                # Create page in Notion
-                page_data = {
-                    "parent": {"database_id": database_id},
-                    "properties": {
-                        "English": {
-                            "title": [{"text": {"content": entry.english_term}}]
-                        },
-                        "Portuguese": {
-                            "rich_text": [{"text": {"content": entry.portuguese_translation}}]
-                        }
-                    }
-                }
-                
-                # Add optional fields if they exist
-                if entry.category:
-                    page_data["properties"]["Category"] = {
-                        "rich_text": [{"text": {"content": entry.category}}]
-                    }
-                
-                if entry.publisher:
-                    page_data["properties"]["Publisher"] = {
-                        "rich_text": [{"text": {"content": entry.publisher}}]
-                    }
-                
-                if entry.comic_universe:
-                    page_data["properties"]["Universe"] = {
-                        "rich_text": [{"text": {"content": entry.comic_universe}}]
-                    }
-                
-                if entry.definition:
-                    page_data["properties"]["Definition"] = {
-                        "rich_text": [{"text": {"content": entry.definition}}]
-                    }
-                
-                if entry.examples:
-                    page_data["properties"]["Examples"] = {
-                        "rich_text": [{"text": {"content": entry.examples}}]
-                    }
-                
-                # Create the page
-                created_page = notion.pages.create(**page_data)
-                
-                # Update our entry with the Notion page ID
-                await db.dictionary_entries.update_one(
-                    {"id": entry.id},
-                    {"$set": {"notion_page_id": created_page["id"]}}
-                )
-                
-                synced_count += 1
-                
-            except Exception as e:
-                errors.append(f"Entry {entry_data.get('english_term', 'unknown')}: {str(e)}")
-        
-        return {
-            "synced_count": synced_count,
-            "total_entries": len(entries_data),
-            "errors": errors[:10] if errors else []  # Limit to first 10 errors
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error syncing to Notion: {str(e)}")
 
 # Include the router in the main app
 app.include_router(api_router)
