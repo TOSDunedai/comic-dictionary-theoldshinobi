@@ -10,6 +10,7 @@ from typing import List, Optional
 import uuid
 from datetime import datetime, timezone, timedelta
 import re
+import asyncio
 
 
 ROOT_DIR = Path(__file__).parent
@@ -20,9 +21,6 @@ import json
 load_dotenv(ROOT_DIR / '.env')
 
 # MongoDB connection
-print("DEBUG MONGO_URL exists:", "MONGO_URL" in os.environ)
-print("DEBUG MONGO_URI exists:", "MONGO_URI" in os.environ)
-print("DEBUG DB_NAME exists:", "DB_NAME" in os.environ)
 
 mongo_url = os.getenv('MONGO_URL') or os.getenv('MONGO_URI')
 if not mongo_url:
@@ -67,6 +65,7 @@ class DictionaryEntry(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     history: List[HistoryEntry] = Field(default_factory=list)
     version: int = Field(default=1)
+    notion_page_id: Optional[str] = None
 
 class DictionaryEntryCreate(BaseModel):
     english_term: str
@@ -128,6 +127,22 @@ def parse_from_mongo(item):
         item['updated_at'] = datetime.fromisoformat(item['updated_at'])
     return item
 
+ND = {"is_deleted": {"$ne": True}}
+COLLATION = {"locale": "pt", "strength": 2}
+DC_RE = r"(^|\W)(dc|vertigo|wildstorm)"
+
+async def find_duplicate(d, exclude_id=None):
+    """Mesmo termo só é duplicado se editora, universo, identidade e versão também forem iguais."""
+    q = {**ND, "english_term": {"$regex": f"^{re.escape(d['english_term'].strip())}$", "$options": "i"}}
+    for k in ("publisher", "comic_universe", "secret_identity", "character_version"):
+        v = (d.get(k) or "").strip()
+        q[k] = {"$regex": f"^{re.escape(v)}$", "$options": "i"} if v else {"$in": [None, ""]}
+    if exclude_id:
+        q["id"] = {"$ne": exclude_id}
+    return await db.dictionary_entries.find_one(q)
+
+DUP_MSG = "Já existe um termo '{}' com a mesma editora, universo, identidade e versão. Para criar outra versão, diferencie a identidade secreta ou a versão do personagem."
+
 # Dictionary routes
 @api_router.get("/")
 async def root():
@@ -146,16 +161,8 @@ async def create_entry(entry: DictionaryEntryCreate):
         entry_obj = DictionaryEntry(**entry_dict)
         entry_data = prepare_for_mongo(entry_obj.dict())
         
-        # Check if term already exists with same publisher AND universe
-        existing = await db.dictionary_entries.find_one({
-            "english_term": {"$regex": f"^{re.escape(entry.english_term)}$", "$options": "i"},
-            "publisher": entry_dict.get("publisher"),
-            "comic_universe": entry_dict.get("comic_universe")
-        })
-        if existing:
-            publisher_text = f" da {entry_dict.get('publisher')}" if entry_dict.get('publisher') else ""
-            universe_text = f" do universo {entry_dict.get('comic_universe')}" if entry_dict.get('comic_universe') else ""
-            raise HTTPException(status_code=400, detail=f"Termo '{entry.english_term}'{publisher_text}{universe_text} já existe no dicionário")
+        if await find_duplicate(entry_dict):
+            raise HTTPException(status_code=400, detail=DUP_MSG.format(entry.english_term))
         
         result = await db.dictionary_entries.insert_one(entry_data)
         return entry_obj
@@ -164,25 +171,72 @@ async def create_entry(entry: DictionaryEntryCreate):
             raise e
         raise HTTPException(status_code=500, detail=str(e))
 
+async def _group_count(field, key):
+    pipe = [{"$match": {**ND, field: {"$nin": [None, ""]}}},
+            {"$group": {"_id": f"${field}", "count": {"$sum": 1}}}, {"$sort": {"_id": 1}}]
+    rows = await db.dictionary_entries.aggregate(pipe).to_list(length=None)
+    return [{key: r["_id"], "count": r["count"]} for r in rows]
+
+# IMPORTANTE: rotas /stats/* ficam ANTES de /dictionary/{entry_id}, senão são capturadas por ele (404)
+@api_router.get("/dictionary/stats/publishers")
+async def get_publishers():
+    return await _group_count("publisher", "publisher")
+
+@api_router.get("/dictionary/stats/categories")
+async def get_categories_stats():
+    return await _group_count("category", "category")
+
+@api_router.get("/dictionary/stats/comic-universes")
+async def get_comic_universes():
+    return await _group_count("comic_universe", "universe")
+
+@api_router.get("/dictionary/stats/letters")
+async def get_letters():
+    pipe = [{"$match": ND}, {"$project": {"l": {"$toUpper": {"$substrCP": ["$english_term", 0, 1]}}}},
+            {"$group": {"_id": "$l", "count": {"$sum": 1}}}]
+    out = {}
+    for r in await db.dictionary_entries.aggregate(pipe).to_list(length=None):
+        k = r["_id"] if re.fullmatch(r"[A-Z]", r["_id"] or "") else "#"
+        out[k] = out.get(k, 0) + r["count"]
+    return [{"letter": k, "count": out[k]} for k in sorted(out)]
+
+@api_router.get("/dictionary/stats/overview")
+async def get_stats():
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    return {
+        "total_entries": await db.dictionary_entries.count_documents(ND),
+        "total_categories": len(await _group_count("category", "category")),
+        "recent_entries": await db.dictionary_entries.count_documents({**ND, "created_at": {"$gte": week_ago}}),
+    }
+
+@api_router.get("/dictionary/stats/meta")
+async def get_meta():
+    """Uma única chamada para estatísticas, categorias, letras e universos (menos requisições no plano free)."""
+    stats, cats, letters, unis = await asyncio.gather(get_stats(), get_categories_stats(), get_letters(), get_comic_universes())
+    return {"stats": stats, "cats": cats, "letters": letters, "universes": [u["universe"] for u in unis]}
+
 @api_router.get("/dictionary/search", response_model=SearchResponse)
 async def search_entries(
     q: Optional[str] = Query(None, description="Search term"),
     category: Optional[str] = Query(None, description="Filter by category"),
     publisher: Optional[str] = Query(None, description="Filter by publisher/editora"),
+    group: Optional[str] = Query(None, description="dc | marvel | others"),
+    letter: Optional[str] = Query(None, description="Primeira letra (A-Z ou #)"),
     page: int = Query(1, ge=1, description="Page number"),
     per_page: int = Query(20, ge=1, le=100, description="Items per page")
 ):
     """Search dictionary entries"""
     try:
         # Build search query
-        search_query = {}
+        search_query = dict(ND)
         
         if q:
             # Search in both English term and Portuguese translation
             search_pattern = {"$regex": re.escape(q), "$options": "i"}
             search_query["$or"] = [
                 {"english_term": search_pattern},
-                {"portuguese_translation": search_pattern}
+                {"portuguese_translation": search_pattern},
+                {"secret_identity": search_pattern}
             ]
         
         if category:
@@ -191,12 +245,22 @@ async def search_entries(
         if publisher:
             search_query["publisher"] = {"$regex": re.escape(publisher), "$options": "i"}
         
+        if group == "dc":
+            search_query["publisher"] = {"$regex": DC_RE, "$options": "i"}
+        elif group == "marvel":
+            search_query["publisher"] = {"$regex": "marvel", "$options": "i"}
+        elif group == "others":
+            search_query["$nor"] = [{"publisher": {"$regex": DC_RE + "|marvel", "$options": "i"}}]
+        if letter:
+            rx = "^[^A-Za-z]" if letter == "#" else "^" + re.escape(letter[:1])
+            search_query["english_term"] = {"$regex": rx, "$options": "i"}
+
         # Get total count
         total = await db.dictionary_entries.count_documents(search_query)
         
         # Get paginated results
         skip = (page - 1) * per_page
-        cursor = db.dictionary_entries.find(search_query).sort("english_term", 1).skip(skip).limit(per_page)
+        cursor = db.dictionary_entries.find(search_query).collation(COLLATION).sort("english_term", 1).skip(skip).limit(per_page)
         entries_data = await cursor.to_list(length=per_page)
         
         # Parse entries
@@ -218,7 +282,7 @@ async def search_entries(
 async def get_all_entries(limit: int = Query(100, ge=1, le=1000)):
     """Get all dictionary entries"""
     try:
-        cursor = db.dictionary_entries.find().sort("english_term", 1).limit(limit)
+        cursor = db.dictionary_entries.find(ND).collation(COLLATION).sort("english_term", 1).limit(limit)
         entries_data = await cursor.to_list(length=limit)
         
         entries = []
@@ -255,7 +319,13 @@ async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate):
             raise HTTPException(status_code=404, detail="Entry not found")
         
         # Prepare update data and track changes
-        update_data = {k: v for k, v in entry_update.dict().items() if v is not None}
+        update_data = entry_update.dict(exclude_unset=True)
+        for req in ("english_term", "portuguese_translation"):
+            if req in update_data and not (update_data[req] or "").strip():
+                raise HTTPException(status_code=400, detail="Termo em inglês e tradução não podem ficar vazios")
+        merged = {**existing_entry, **update_data}
+        if await find_duplicate(merged, exclude_id=entry_id):
+            raise HTTPException(status_code=400, detail=DUP_MSG.format(merged["english_term"]))
         history_entries = []
         
         if update_data:
@@ -339,50 +409,6 @@ async def delete_entry(entry_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-@api_router.get("/dictionary/stats/publishers")
-async def get_publishers():
-    """Get all available publishers/editoras"""
-    try:
-        pipeline = [
-            {"$match": {"publisher": {"$ne": None, "$ne": ""}}},
-            {"$group": {"_id": "$publisher", "count": {"$sum": 1}}},
-            {"$sort": {"_id": 1}}
-        ]
-        
-        publishers = await db.dictionary_entries.aggregate(pipeline).to_list(length=None)
-        return [{"publisher": pub["_id"], "count": pub["count"]} for pub in publishers]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@api_router.get("/dictionary/stats/comic-universes")
-async def get_comic_universes():
-    """Get all available comic universes"""
-    try:
-        pipeline = [
-            {"$match": {"comic_universe": {"$ne": None, "$ne": ""}}},
-            {"$group": {"_id": "$comic_universe", "count": {"$sum": 1}}},
-            {"$sort": {"_id": 1}}
-        ]
-        
-        universes = await db.dictionary_entries.aggregate(pipeline).to_list(length=None)
-        return [{"universe": univ["_id"], "count": univ["count"]} for univ in universes]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-async def get_categories():
-    """Helper function to get categories for stats"""
-    try:
-        pipeline = [
-            {"$match": {"category": {"$ne": None, "$ne": ""}}},
-            {"$group": {"_id": "$category", "count": {"$sum": 1}}},
-            {"$sort": {"_id": 1}}
-        ]
-        
-        categories = await db.dictionary_entries.aggregate(pipeline).to_list(length=None)
-        return [{"category": cat["_id"], "count": cat["count"]} for cat in categories]
-    except Exception as e:
-        return []
 
 @api_router.get("/notion/databases")
 async def list_notion_databases():
@@ -547,7 +573,7 @@ async def sync_to_notion(database_id: str):
             raise HTTPException(status_code=400, detail="Notion integration not configured")
         
         # Get all dictionary entries
-        cursor = db.dictionary_entries.find()
+        cursor = db.dictionary_entries.find(ND)
         entries_data = await cursor.to_list(length=None)
         
         synced_count = 0
@@ -623,27 +649,6 @@ async def sync_to_notion(database_id: str):
         
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error syncing to Notion: {str(e)}")
-
-@api_router.get("/dictionary/stats/overview")
-async def get_stats():
-    """Get dictionary statistics"""
-    try:
-        total_entries = await db.dictionary_entries.count_documents({})
-        total_categories = len(await get_categories())
-        
-        # Get recent entries (last 7 days)
-        week_ago = datetime.now(timezone.utc) - timedelta(days=7)
-        recent_entries = await db.dictionary_entries.count_documents({
-            "created_at": {"$gte": week_ago.isoformat()}
-        })
-        
-        return {
-            "total_entries": total_entries,
-            "total_categories": total_categories,
-            "recent_entries": recent_entries
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 # Include the router in the main app
 app.include_router(api_router)
