@@ -2,11 +2,28 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import axios from "axios";
 
 const API = `${process.env.REACT_APP_BACKEND_URL || ""}/api`;
-const BASE_CATS = ["Personagens", "Equipamentos/Itens", "Locais", "Conceitos/Eventos", "Poderes", "Organizações", "Terminologia", "Elementos da História", "Termos de Arte", "Gêneros", "Outros"];
-const BASE_PUBS = ["Marvel Comics", "DC Comics", "Image Comics", "Dark Horse Comics", "IDW Publishing", "Vertigo", "Wildstorm", "Mangá", "Quadrinhos Brasileiros", "Independente", "Outros"];
-const GROUPS = [["", "Todas"], ["marvel", "Marvel"], ["dc", "DC"], ["others", "Outras"]];
-const LABELS = { english_term: "Termo (EN)", portuguese_translation: "Tradução (PT)", category: "Categoria", publisher: "Editora", comic_universe: "Universo", secret_identity: "Identidades", character_version: "Versão do personagem", definition: "Definição", examples: "Exemplos" };
-const EMPTY = Object.fromEntries(Object.keys(LABELS).map((k) => [k, ""]));
+
+// ---- listas fixas (devem ser iguais às do backend) ----
+const PUBS = ["Marvel", "DC", "Image", "Boom Studios", "Dark Horse", "Outros"];
+const PUB_COLOR = { Marvel: "#ef5350", DC: "#4c8dff", Image: "#f5a524", "Boom Studios": "#a78bfa", "Dark Horse": "#2dd4bf", Outros: "#9ca3af" };
+const CATS = [
+  ["Personagens", "Heróis, vilões, entidades e codinomes"],
+  ["Lugares", "Cidades, planetas, dimensões e edifícios"],
+  ["Itens e Equipamentos", "Armas, artefatos, armaduras e veículos"],
+  ["Grupos e Organizações", "Equipes, agências, sociedades e facções"],
+  ["Poderes e Habilidades", "Poderes, técnicas, magias e capacidades"],
+  ["Espécies e Criaturas", "Raças, espécies alienígenas e monstros"],
+  ["Tecnologia e Ciência", "Tecnologias, experimentos e conceitos científicos"],
+  ["Eventos e Fenômenos", "Guerras, crises, acontecimentos e fenômenos"],
+  ["Conceitos e Terminologia", "Conceitos cosmológicos, expressões e termos específicos"],
+  ["Documentos e Idiomas", "Livros, registros, línguas e sistemas de escrita"],
+];
+const CAT_NAMES = CATS.map(([n]) => n);
+const CAT_DESC = Object.fromEntries(CATS);
+const PAL = ["#facc15", "#fb923c", "#34d399", "#818cf8", "#22d3ee", "#a3e635", "#f472b6", "#c084fc", "#fb7185", "#94a3b8"];
+const catColor = (c) => PAL[CAT_NAMES.indexOf(c)] || "#9ca3af";
+const FIELDS = ["english_term", "portuguese_translation", "category", "publisher", "comic_universe", "definition", "examples"];
+const LABELS = { english_term: "Termo (EN)", portuguese_translation: "Tradução (PT)", category: "Categoria", publisher: "Editora", comic_universe: "Universo", secret_identity: "Identidades", identities: "Identidades", character_version: "Versão do personagem", definition: "Definição", examples: "Exemplos" };
 const SHOWN = 40;
 
 const fmt = (d) => new Date(d).toLocaleString("pt-BR");
@@ -15,31 +32,53 @@ const norm = (s) => (s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").t
 const splitIds = (s) => (s ? s.split(/\s*\/\s*/).filter(Boolean) : []);
 const letterOf = (t) => { const c = norm(t).charAt(0).toUpperCase(); return /[A-Z]/.test(c) ? c : "#"; };
 const uniq = (a) => [...new Set(a.filter(Boolean))].sort((x, y) => x.localeCompare(y, "pt"));
-
-// cores: editoras (discretas) e categorias (tags)
-const PAL = ["#facc15", "#fb923c", "#34d399", "#818cf8", "#22d3ee", "#a3e635", "#f472b6", "#c084fc", "#fb7185", "#94a3b8"];
-const CAT_KEYS = [["person", 0], ["equip", 1], ["local", 2], ["conceit", 3], ["poder", 4], ["organiza", 5], ["hist", 6], ["arte", 7], ["gener", 8], ["termin", 9]];
-const hash = (s) => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
-const catColor = (c) => { const n = norm(c); const k = CAT_KEYS.find(([p]) => n.includes(p)); return PAL[k ? k[1] : hash(n) % PAL.length]; };
-const PUB_KEYS = [[/marvel/, "#ef5350"], [/(^|\W)dc(\W|$)/, "#4c8dff"], [/image/, "#f5a524"], [/dark horse/, "#2dd4bf"], [/idw/, "#a78bfa"], [/vertigo/, "#d46bd0"], [/wildstorm/, "#38bdf8"], [/manga/, "#fb7185"], [/brasil/, "#4ade80"]];
-const pubColor = (p) => { const n = norm(p); const k = PUB_KEYS.find(([r]) => r.test(n)); return k ? k[1] : "#9ca3af"; };
-const GROUP_COLOR = { marvel: "#ef5350", dc: "#4c8dff", others: "#9ca3af" };
 const tint = (c) => ({ color: c, borderColor: c + "66", background: c + "14" });
+const blankId = () => ({ name: "", version: "", current: false, definition: "", open: false });
 
-const inGroup = (p, g) => {
-  const n = norm(p);
-  const dc = /(^|\W)(dc|vertigo|wildstorm)(\W|$)/.test(n), mv = /marvel/.test(n);
-  return g === "dc" ? dc : g === "marvel" ? mv : g === "others" ? !dc && !mv : true;
+// valores antigos -> sugestão da lista fixa ("" = não dá para decidir sozinho)
+const PUB_RULES = [[/marvel/, "Marvel"], [/(^|\W)(dc|vertigo|wildstorm)(\W|$)/, "DC"], [/image/, "Image"], [/boom/, "Boom Studios"], [/dark horse/, "Dark Horse"]];
+const suggestPub = (p) => { if (!p) return ""; if (PUBS.includes(p)) return p; const r = PUB_RULES.find(([x]) => x.test(norm(p))); return r ? r[1] : "Outros"; };
+const CAT_RULES = [["person", "Personagens"], ["loca", "Lugares"], ["lugar", "Lugares"], ["equip", "Itens e Equipamentos"], ["iten", "Itens e Equipamentos"], ["item", "Itens e Equipamentos"], ["organiza", "Grupos e Organizações"], ["grupo", "Grupos e Organizações"], ["equipe", "Grupos e Organizações"], ["poder", "Poderes e Habilidades"], ["habilid", "Poderes e Habilidades"], ["especie", "Espécies e Criaturas"], ["criatura", "Espécies e Criaturas"], ["tecnolog", "Tecnologia e Ciência"], ["cienc", "Tecnologia e Ciência"], ["evento", "Eventos e Fenômenos"], ["fenomen", "Eventos e Fenômenos"], ["conceit", "Conceitos e Terminologia"], ["termin", "Conceitos e Terminologia"], ["document", "Documentos e Idiomas"], ["idioma", "Documentos e Idiomas"], ["lingua", "Documentos e Idiomas"]];
+const suggestCat = (c) => {
+  if (!c) return "";
+  if (CAT_NAMES.includes(c)) return c;
+  const n = norm(c), hit = new Set(CAT_RULES.filter(([k]) => n.includes(k)).map(([, v]) => v));
+  return hit.size === 1 ? [...hit][0] : "";
+};
+
+// identidades: usa o campo novo; entradas antigas são convertidas na leitura
+const getIds = (t) => {
+  if (t.identities?.length) return t.identities.map((i) => ({ name: i.name, version: i.version || "", current: !!i.current, definition: i.definition || "" }));
+  return splitIds(t.secret_identity).map((n, i) => ({ name: n, version: i === 0 ? t.character_version || "" : "", current: false, definition: "" }));
+};
+const decorate = ({ history, ...e }) => {
+  const ids = getIds(e);
+  return { ...e, _pub: suggestPub(e.publisher), _cat: suggestCat(e.category), _ids: ids, _hay: norm([e.english_term, e.portuguese_translation, ...ids.map((i) => `${i.name} ${i.version} ${i.definition}`)].join(" ")) };
+};
+// une as identidades do termo principal com as dos termos absorvidos (sem repetir nomes; só um "atual")
+const mergeIds = (t, srcs) => {
+  const out = [], idx = {};
+  const add = (i) => {
+    const k = norm(i.name);
+    if (!k) return;
+    if (k in idx) {
+      const o = out[idx[k]];
+      if (!o.version && i.version) o.version = i.version;
+      if (!o.definition && i.definition) o.definition = i.definition;
+      if (i.current && !out.some((x) => x.current)) o.current = true;
+    } else { idx[k] = out.length; out.push({ ...i }); }
+  };
+  t._ids.forEach(add);
+  srcs.forEach((x) => x._ids.forEach(add));
+  let seen = false;
+  out.forEach((i) => { if (i.current) { if (seen) i.current = false; seen = true; } });
+  return out;
 };
 const match = (e, { q, group, category, letter }) => {
-  if (group && !inGroup(e.publisher, group)) return false;
-  if (category && e.category !== category) return false;
+  if (group && e._pub !== group) return false;
+  if (category && (category === "__none" ? e._cat : e._cat !== category)) return false;
   if (letter && letterOf(e.english_term) !== letter) return false;
-  if (q) {
-    const hay = norm([e.english_term, e.portuguese_translation, e.secret_identity, e.character_version].join(" "));
-    return q.split(" ").every((w) => hay.includes(w));
-  }
-  return true;
+  return !q || q.split(" ").every((w) => e._hay.includes(w));
 };
 
 function Modal({ title, onClose, children, wide }) {
@@ -72,21 +111,29 @@ const Field = ({ label, hint, className = "", children }) => (
 function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
   const edit = !!entry?.id;
   const src = entry || prefill || {};
-  const [f, setF] = useState(() => Object.fromEntries(Object.keys(EMPTY).map((k) => [k, src[k] || ""])));
-  const [ids, setIds] = useState(() => { const a = splitIds(src.secret_identity); return addId ? [...a, ""] : a.length ? a : [""]; });
-  const [focusIdx, setFocusIdx] = useState(addId ? ids.length - 1 : -1);
+  const [f, setF] = useState(() => ({ ...Object.fromEntries(FIELDS.map((k) => [k, src[k] || ""])), category: suggestCat(src.category), publisher: suggestPub(src.publisher) }));
+  const [ids, setIds] = useState(() => { const a = getIds(src); const rows = a.length ? a.map((r) => ({ ...r, open: !!r.definition })) : [blankId()]; return addId ? [...rows, blankId()] : rows; });
+  const [focusIdx] = useState(addId ? ids.length - 1 : -1);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const set = (k) => (e) => setF((p) => ({ ...p, [k]: e.target.value }));
-  const isChar = norm(f.category).includes("person") || ids.some((x) => x.trim()) || f.character_version;
+  const setRow = (i, patch) => setIds((p) => p.map((r, j) => (j === i ? { ...r, ...patch } : patch.current ? { ...r, current: false } : r)));
+  const isChar = f.category === "Personagens" || ids.some((r) => r.name.trim());
+  const oldCat = src.category && !CAT_NAMES.includes(src.category) ? src.category : "";
+  const oldPub = src.publisher && !PUBS.includes(src.publisher) ? src.publisher : "";
 
   const submit = async (e) => {
     e.preventDefault();
     if (!f.english_term.trim() || !f.portuguese_translation.trim()) return setErr("Preencha o termo em inglês e a tradução.");
+    if (!f.category) return setErr("Escolha a categoria.");
+    if (!f.publisher) return setErr("Escolha a editora.");
     setBusy(true);
     setErr("");
-    const body = Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.trim() || null]));
-    body.secret_identity = ids.map((x) => x.trim()).filter(Boolean).join(" / ") || null;
+    const body = Object.fromEntries(FIELDS.map((k) => [k, f[k].trim() || null]));
+    const rows = ids.filter((r) => r.name.trim()).map((r) => ({ name: r.name.trim(), version: r.version.trim() || null, current: r.current, definition: r.definition.trim() || null }));
+    body.identities = rows.length ? rows : null;
+    body.secret_identity = rows.map((r) => r.name).join(" / ") || null;
+    body.character_version = rows.length ? null : src.character_version || null;
     try {
       if (edit) await axios.put(`${API}/dictionary/${entry.id}`, body);
       else await axios.post(`${API}/dictionary`, body);
@@ -115,13 +162,17 @@ function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
           <section>
             <div className="lbl t-red mb-2">Classificação</div>
             <div className="grid md:grid-cols-3 gap-4">
-              <Field label="Categoria">
-                <input className="input" list="dl-cats" value={f.category} onChange={set("category")} placeholder="Personagens" />
-                <datalist id="dl-cats">{lists.cats.map((c) => <option key={c} value={c} />)}</datalist>
+              <Field label="Categoria *" hint={CAT_DESC[f.category] || (oldCat ? `Valor antigo: “${oldCat}”. Escolha a categoria correta.` : "Escolha a que melhor descreve o termo.")}>
+                <select className="input" value={f.category} onChange={set("category")}>
+                  <option value="">Selecione…</option>
+                  {CATS.map(([n]) => <option key={n}>{n}</option>)}
+                </select>
               </Field>
-              <Field label="Editora">
-                <input className="input" list="dl-pubs" value={f.publisher} onChange={set("publisher")} placeholder="Marvel Comics" />
-                <datalist id="dl-pubs">{lists.pubs.map((c) => <option key={c} value={c} />)}</datalist>
+              <Field label="Editora *" hint={oldPub && f.publisher ? `Valor antigo: “${oldPub}”.` : ""}>
+                <select className="input" value={f.publisher} onChange={set("publisher")}>
+                  <option value="">Selecione…</option>
+                  {PUBS.map((n) => <option key={n}>{n}</option>)}
+                </select>
               </Field>
               <Field label="Universo">
                 <input className="input" list="dl-unis" value={f.comic_universe} onChange={set("comic_universe")} placeholder="Terra-616, DCU…" />
@@ -131,27 +182,27 @@ function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
           </section>
 
           {isChar ? (
-            <section className="space-y-4">
-              <div className="lbl t-red">Personagem</div>
-              <div>
-                <span className="lbl block mb-1">Identidades secretas / nomes reais</span>
-                <div className="space-y-2">
-                  {ids.map((v, i) => (
-                    <div key={i} className="flex gap-2">
-                      <input autoFocus={focusIdx === i} className="input" value={v} placeholder={i === 0 ? "Hank Pym" : "Scott Lang"} onChange={(e) => setIds((p) => p.map((x, j) => (j === i ? e.target.value : x)))} />
+            <section>
+              <div className="lbl t-red mb-2">Identidades e versões</div>
+              <div className="space-y-2">
+                {ids.map((r, i) => (
+                  <div key={i} className="panel p-2 space-y-2">
+                    <div className="flex flex-wrap gap-2 items-center">
+                      <button type="button" className={`btn star ${r.current ? "on-star" : ""}`} aria-pressed={r.current} title={r.current ? "É o atual (clique para desmarcar)" : "Marcar como atual"} onClick={() => setRow(i, { current: !r.current })}>★</button>
+                      <input autoFocus={focusIdx === i} className="input flex-1" style={{ minWidth: "10rem" }} value={r.name} placeholder={i === 0 ? "Nome (ex.: Hank Pym)" : "Nome (ex.: Scott Lang)"} onChange={(e) => setRow(i, { name: e.target.value })} />
+                      <input className="input flex-1" style={{ minWidth: "10rem" }} value={r.version} placeholder="Versão (ex.: Primeira encarnação)" onChange={(e) => setRow(i, { version: e.target.value })} />
+                      <button type="button" className="btn btn-sm" aria-expanded={r.open} onClick={() => setRow(i, { open: !r.open })}>{r.open ? "▾" : "▸"} detalhes{!r.open && r.definition.trim() ? " ●" : ""}</button>
                       {ids.length > 1 && <button type="button" className="btn" aria-label="Remover identidade" onClick={() => setIds((p) => p.filter((_, j) => j !== i))}>×</button>}
                     </div>
-                  ))}
-                </div>
-                <button type="button" className="btn mt-2" onClick={() => { setFocusIdx(ids.length); setIds((p) => [...p, ""]); }}>+ Adicionar identidade</button>
-                <span className="block text-xs t-mut mt-1">Várias identidades ficam no mesmo termo (ex.: Hank Pym, Scott Lang, Eric O’Grady).</span>
+                    {r.open && <textarea className="input" rows={3} value={r.definition} placeholder="Detalhes e definição desta identidade (aparecem na aba dela no card)" onChange={(e) => setRow(i, { definition: e.target.value })} />}
+                  </div>
+                ))}
               </div>
-              <Field label="Versão" hint="Ex.: Primeira encarnação, Ultimate, Anos 90">
-                <input className="input" value={f.character_version} onChange={set("character_version")} />
-              </Field>
+              <button type="button" className="btn mt-2" onClick={() => setIds((p) => [...p, blankId()])}>+ Adicionar identidade</button>
+              <p className="text-xs t-mut mt-2">Cada identidade tem sua versão e seus detalhes, que aparecem na aba dela no card. A estrela ★ marca quem é o atual (só um por termo).</p>
             </section>
           ) : (
-            <p className="text-xs t-mut">Escolha a categoria “Personagens” para informar identidades e versão.</p>
+            <p className="text-xs t-mut">Escolha a categoria “Personagens” para informar identidades e versões.</p>
           )}
 
           <section className="space-y-4">
@@ -165,6 +216,85 @@ function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
           <button className="btn btn-red" disabled={busy}>{busy ? "Salvando…" : edit ? "Salvar alterações" : "Adicionar termo"}</button>
         </div>
       </form>
+    </Modal>
+  );
+}
+
+function GuideDialog({ onClose }) {
+  return (
+    <Modal title="Guia de categorias" onClose={onClose}>
+      <div className="p-5 space-y-3">
+        {CATS.map(([n, d]) => (
+          <div key={n} className="flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-3">
+            <span className="tag shrink-0" style={tint(catColor(n))}>{n}</span>
+            <span className="text-sm t-mut">{d}</span>
+          </div>
+        ))}
+      </div>
+    </Modal>
+  );
+}
+
+function OrganizeDialog({ all, onClose, onDone }) {
+  const [pick, setPick] = useState({});
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const rows = useMemo(() => {
+    const out = [];
+    [["publisher", PUBS, suggestPub, "Editora"], ["category", CAT_NAMES, suggestCat, "Categoria"]].forEach(([field, fixed, sug, label]) => {
+      const m = {};
+      all.forEach((e) => { const v = e[field] || ""; if ((v && !fixed.includes(v)) || (!v && field === "publisher")) m[v] = (m[v] || 0) + 1; });
+      Object.entries(m).forEach(([old, n]) => out.push({ key: `${field}|${old}`, field, label, old, n, sug: sug(old), fixed }));
+    });
+    return out;
+  }, [all]);
+  const noCat = all.filter((e) => !e.category).length;
+  const val = (r) => pick[r.key] ?? r.sug;
+
+  const apply = async () => {
+    setBusy(true);
+    setMsg("");
+    let n = 0;
+    try {
+      for (const r of rows) {
+        const to = val(r);
+        if (!to) continue;
+        const { data } = await axios.post(`${API}/dictionary/remap`, { field: r.field, old: r.old, new: to });
+        n += data.updated;
+      }
+      setMsg(`${n} termo(s) atualizados.`);
+      onDone();
+    } catch (ex) { setMsg(errMsg(ex, "Não foi possível aplicar.")); }
+    setBusy(false);
+  };
+
+  return (
+    <Modal title="Organizar editoras e categorias" onClose={onClose} wide>
+      <div className="p-5 space-y-4 max-h-[70vh] overflow-y-auto">
+        {msg && <div className="alert" role="status">{msg}</div>}
+        {rows.length === 0 ? <p className="text-sm">Tudo organizado ✓ — nenhum valor antigo restante.</p> : (
+          <>
+            <p className="text-sm t-mut">Cada valor antigo abaixo será trocado em <b>todos</b> os termos que o usam. Já deixei uma sugestão; ajuste se precisar. Em “decidir depois”, nada é alterado.</p>
+            {rows.map((r) => (
+              <div key={r.key} className="flex flex-wrap items-center gap-2 border-b-line pb-3">
+                <span className="lbl w-20">{r.label}</span>
+                <span className="chip">{r.old || "(sem editora)"} · {r.n}</span>
+                <span className="t-mut">→</span>
+                <select className="input flex-1" style={{ minWidth: "12rem" }} value={val(r)} onChange={(e) => setPick((p) => ({ ...p, [r.key]: e.target.value }))}>
+                  <option value="">— decidir depois —</option>
+                  {r.fixed.map((n) => <option key={n}>{n}</option>)}
+                </select>
+                {!r.sug && r.old && <span className="text-xs t-mut w-full">Sem sugestão automática (pode ser ambíguo): se os termos se dividem entre categorias, deixe para decidir um a um pelo filtro “A organizar”.</span>}
+              </div>
+            ))}
+          </>
+        )}
+        {noCat > 0 && <p className="text-xs t-mut">{noCat} termo(s) sem categoria: use o filtro “A organizar” na lista e escolha a categoria de cada um.</p>}
+      </div>
+      <div className="flex justify-end gap-2 px-5 py-3 border-t-line">
+        <button className="btn" onClick={onClose}>Fechar</button>
+        {rows.length > 0 && <button className="btn btn-red" disabled={busy} onClick={apply}>{busy ? "Aplicando…" : "Aplicar trocas"}</button>}
+      </div>
     </Modal>
   );
 }
@@ -198,12 +328,112 @@ function HistoryDialog({ entry, onClose }) {
   );
 }
 
-function EntryCard({ t, onEdit, onHistory }) {
+function MergeDialog({ target, all, onClose, onDone }) {
+  const key = norm(target.english_term);
+  const [base, setBase] = useState(target);
+  const [srcs, setSrcs] = useState(() => all.filter((e) => e.id !== target.id && norm(e.english_term) === key));
+  const [off, setOff] = useState({});
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const chosen = srcs.filter((x) => !off[x.id]);
+  const ids = mergeIds(base, chosen);
+  const found = useMemo(() => {
+    const w = norm(q);
+    if (!w) return [];
+    return all.filter((e) => e.id !== target.id && !srcs.some((x) => x.id === e.id) && w.split(" ").every((p) => e._hay.includes(p))).slice(0, 6);
+  }, [q, all, target.id, srcs]);
+  const diffPT = uniq(chosen.map((x) => x.portuguese_translation).filter((x) => x !== base.portuguese_translation));
+  const diffMeta = chosen.some((x) => x._pub !== base._pub || x._cat !== base._cat);
+
+  const run = async () => {
+    setBusy(true);
+    setMsg("");
+    const pick = (k) => base[k] || chosen.map((x) => x[k]).find(Boolean) || null;
+    const rows = ids.map((i) => ({ name: i.name, version: i.version || null, current: i.current, definition: i.definition || null }));
+    const body = {
+      english_term: base.english_term, portuguese_translation: base.portuguese_translation,
+      category: base.category || null, publisher: base.publisher || null,
+      comic_universe: pick("comic_universe"), definition: pick("definition"), examples: pick("examples"),
+      identities: rows.length ? rows : null, secret_identity: rows.map((r) => r.name).join(" / ") || null, character_version: null,
+    };
+    try { await axios.put(`${API}/dictionary/${base.id}`, body); }
+    catch (ex) { setMsg(errMsg(ex, "Não foi possível atualizar o termo principal.")); setBusy(false); return; }
+    // guarda o resultado já gravado: se algum DELETE falhar, uma nova tentativa parte daqui (não perde nada)
+    setBase({ ...base, ...body, _ids: ids });
+    const failed = [];
+    for (const x of chosen) { try { await axios.delete(`${API}/dictionary/${x.id}`); } catch { failed.push(x); } }
+    onDone();
+    if (failed.length) { setSrcs(failed); setOff({}); setMsg(`Identidades unidas, mas ${failed.length} termo(s) não puderam ser removidos. Clique em Mesclar de novo.`); setBusy(false); }
+    else onClose();
+  };
+
+  const idLine = (x) => x._ids.map((i) => i.name + (i.version ? ` → ${i.version}` : "")).join(" · ") || "sem identidades";
+  return (
+    <Modal title="Mesclar termos" onClose={onClose} wide>
+      <div className="p-5 space-y-5 max-h-[72vh] overflow-y-auto">
+        {msg && <div className="alert" role="alert">{msg}</div>}
+        <div>
+          <div className="lbl t-red mb-1">Termo principal (este card é mantido)</div>
+          <p className="font-semibold">{target.english_term} <span className="t-mut">→</span> {base.portuguese_translation}</p>
+        </div>
+
+        <div>
+          <div className="lbl t-red mb-2">Termos que serão absorvidos e removidos</div>
+          <div className="space-y-2">
+            {srcs.length === 0 && <p className="text-sm t-mut">Nenhum termo igual encontrado. Use a busca abaixo para adicionar.</p>}
+            {srcs.map((x) => (
+              <label key={x.id} className="flex gap-3 items-start panel p-2 cursor-pointer">
+                <input type="checkbox" className="mt-1" checked={!off[x.id]} onChange={() => setOff((p) => ({ ...p, [x.id]: !p[x.id] }))} />
+                <span className="text-sm min-w-0">
+                  <b>{x.english_term}</b> <span className="t-mut">→</span> {x.portuguese_translation}
+                  <span className="block t-mut text-xs">{[x._pub, x._cat].filter(Boolean).join(" · ")} · {idLine(x)}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <input className="input mt-3" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Buscar outro termo para adicionar à mesclagem…" aria-label="Buscar termo para mesclar" />
+          {found.map((x) => (
+            <button key={x.id} type="button" className="btn w-full text-left mt-1" onClick={() => { setSrcs((p) => [...p, x]); setQ(""); }}>
+              + {x.english_term} → {x.portuguese_translation} <span className="t-mut">· {idLine(x)}</span>
+            </button>
+          ))}
+        </div>
+
+        {(diffPT.length > 0 || diffMeta) && (
+          <div className="alert text-xs space-y-1">
+            {diffPT.length > 0 && <p>Traduções diferentes ({diffPT.join(", ")}): será mantida a do termo principal, “{base.portuguese_translation}”.</p>}
+            {diffMeta && <p>Editora ou categoria diferentes: valem as do termo principal.</p>}
+          </div>
+        )}
+
+        <div>
+          <div className="lbl t-red mb-2">Resultado: {ids.length} identidade(s)</div>
+          {ids.length === 0 ? <p className="text-sm t-mut">Nenhuma identidade.</p> : ids.map((i) => (
+            <div key={i.name} className={`idrow ${i.current ? "cur" : ""}`}>
+              <span className="idstar">{i.current ? "★" : "·"}</span><span>{i.name}</span>{i.version && <span className="t-mut"> → {i.version}</span>}
+            </div>
+          ))}
+          <p className="text-xs t-mut mt-2">Definição, exemplos e universo vazios no termo principal são preenchidos com os dos absorvidos. Os termos removidos ficam só marcados como excluídos no banco.</p>
+        </div>
+      </div>
+      <div className="flex justify-end gap-2 px-5 py-3 border-t-line">
+        <button className="btn" onClick={onClose}>Cancelar</button>
+        <button className="btn btn-red" disabled={busy || chosen.length === 0} onClick={run}>{busy ? "Mesclando…" : `Mesclar ${chosen.length} termo(s)`}</button>
+      </div>
+    </Modal>
+  );
+}
+
+function EntryCard({ t, dups, onEdit, onHistory, onMerge }) {
   const [copied, setCopied] = useState(false);
   const [open, setOpen] = useState(false);
+  const [selName, setSelName] = useState(null);
+  const [openDef, setOpenDef] = useState(false);
   const copy = () => navigator.clipboard?.writeText(t.portuguese_translation).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
-  const ids = splitIds(t.secret_identity);
-  const pc = t.publisher ? pubColor(t.publisher) : "#3a3a3f";
+  const ids = [...t._ids].sort((a, b) => b.current - a.current);
+  const sel = ids.find((i) => i.name === selName) || ids[0];
+  const pc = PUB_COLOR[t._pub] || "#3a3a3f";
   return (
     <article className="panel card" style={{ borderLeftColor: pc }}>
       <div className="flex justify-between gap-2">
@@ -218,15 +448,31 @@ function EntryCard({ t, onEdit, onHistory }) {
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-1.5 mt-2">
-        {t.publisher && <span className="pub" style={{ color: pc }}><i style={{ background: pc }} />{t.publisher}</span>}
-        {t.category && <span className="tag" style={tint(catColor(t.category))}>{t.category}</span>}
+        {t._pub && <span className="pub" style={{ color: pc }}><i style={{ background: pc }} />{t._pub}</span>}
+        {t._cat ? <span className="tag" style={tint(catColor(t._cat))} title={CAT_DESC[t._cat]}>{t._cat}</span> : <span className="tag tag-dash" title="Categoria a organizar">⚠ {t.category || "sem categoria"}</span>}
         {t.comic_universe && <span className="chip">{t.comic_universe}</span>}
+        {dups > 0 && <button type="button" className="chip chip-add ml-auto" title="Há outros termos iguais: unir as identidades em um só" onClick={() => onMerge(t)}>⇄ mesclar ({dups})</button>}
       </div>
-      {(ids.length > 0 || t.character_version || norm(t.category).includes("person")) && (
-        <div className="flex flex-wrap items-center gap-1.5 mt-2">
-          {ids.map((i) => <span key={i} className="chip chip-id">{i}</span>)}
-          {(ids.length > 0 || norm(t.category).includes("person")) && <button type="button" className="chip chip-add" title="Adicionar outra identidade secreta" aria-label="Adicionar identidade secreta" onClick={() => onEdit(t, true)}>+</button>}
-          {t.character_version && <span className="text-xs t-mut">{t.character_version}</span>}
+      {(ids.length > 0 || t._cat === "Personagens") && (
+        <div className="mt-3">
+          <div className="tabs" role="tablist" aria-label="Identidades">
+            {ids.map((i, n) => (
+              <button key={i.name + n} type="button" role="tab" aria-selected={sel === i} className={`itab ${sel === i ? "on" : ""}`} onClick={() => { setSelName(i.name); setOpenDef(false); }}>
+                {i.current && <span className="st">★ </span>}{i.name}
+              </button>
+            ))}
+            <button type="button" className="itab itab-add" title="Adicionar outra identidade" aria-label="Adicionar identidade" onClick={() => onEdit(t, true)}>+</button>
+          </div>
+          {sel && (
+            <div className="ipanel" role="tabpanel">
+              {(sel.current || sel.version) && (
+                <div className="text-xs">{sel.current && <b className="st">★ Atual</b>}{sel.current && sel.version && " · "}<span className="t-mut">{sel.version}</span></div>
+              )}
+              {sel.definition
+                ? <p className={`text-sm mt-1 cursor-pointer ${openDef ? "" : "line-clamp-4"}`} onClick={() => setOpenDef(!openDef)} title="Clique para expandir">{sel.definition}</p>
+                : <p className="text-xs t-mut mt-1">Sem detalhes cadastrados para esta identidade.</p>}
+            </div>
+          )}
         </div>
       )}
       {(t.definition || t.examples) && (
@@ -250,9 +496,12 @@ export default function App() {
   const [error, setError] = useState("");
   const [dlg, setDlg] = useState(null);
   const [hist, setHist] = useState(null);
+  const [guide, setGuide] = useState(false);
+  const [org, setOrg] = useState(false);
+  const [mrg, setMrg] = useState(null);
   const alive = useRef(true);
 
-  // Carrega o dicionário inteiro uma vez; filtros e busca rodam no navegador (rápido e sem depender do servidor)
+  // Carrega o dicionário inteiro uma vez; filtros e busca rodam no navegador
   const fetchAll = useCallback(async (attempt = 0) => {
     let retrying = false;
     setLoading(true);
@@ -267,7 +516,7 @@ export default function App() {
         pg++;
       }
       if (!alive.current) return;
-      setAll(list.filter((e) => !e.is_deleted).map(({ history, ...e }) => e).sort((a, b) => a.english_term.localeCompare(b.english_term, "pt", { sensitivity: "base" })));
+      setAll(list.filter((e) => !e.is_deleted).map(decorate).sort((a, b) => a.english_term.localeCompare(b.english_term, "pt", { sensitivity: "base" })));
       setWaking(false);
     } catch {
       if (!alive.current) return;
@@ -288,19 +537,20 @@ export default function App() {
   useEffect(() => setShown(SHOWN), [q, group, category, letter]);
 
   const f = { q: norm(q), group, category, letter };
-  const list = useMemo(() => all.filter((e) => match(e, f)), [all, q, group, category, letter]);
+  const list = useMemo(() => all.filter((e) => match(e, f)), [all, q, group, category, letter]); // eslint-disable-line react-hooks/exhaustive-deps
   const counts = useMemo(() => {
     const g = {}, c = {}, l = {};
-    GROUPS.forEach(([v]) => { g[v] = all.filter((e) => match(e, { ...f, group: v })).length; });
+    ["", ...PUBS].forEach((v) => { g[v] = all.filter((e) => match(e, { ...f, group: v })).length; });
     all.forEach((e) => {
-      if (match(e, { ...f, category: "" }) && e.category) c[e.category] = (c[e.category] || 0) + 1;
+      if (match(e, { ...f, category: "" })) { const k = e._cat || "__none"; c[k] = (c[k] || 0) + 1; }
       if (match(e, { ...f, letter: "" })) { const x = letterOf(e.english_term); l[x] = (l[x] || 0) + 1; }
     });
     return { g, c, l };
-  }, [all, q, group, category, letter]);
+  }, [all, q, group, category, letter]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const allCats = useMemo(() => uniq(all.map((e) => e.category)), [all]);
-  const lists = useMemo(() => ({ cats: uniq([...BASE_CATS, ...allCats]), pubs: uniq([...BASE_PUBS, ...all.map((e) => e.publisher)]), unis: uniq(all.map((e) => e.comic_universe)) }), [all, allCats]);
+  const pending = useMemo(() => all.filter((e) => !PUBS.includes(e.publisher) || !CAT_NAMES.includes(e.category)).length, [all]);
+  const termCount = useMemo(() => { const m = {}; all.forEach((e) => { const k = norm(e.english_term); m[k] = (m[k] || 0) + 1; }); return m; }, [all]);
+  const unis = useMemo(() => ({ unis: uniq(all.map((e) => e.comic_universe)) }), [all]);
   const filtered = q || group || category || letter;
   const clear = () => { setQ(""); setGroup(""); setCategory(""); setLetter(""); };
   const alphabet = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", "#"];
@@ -312,8 +562,9 @@ export default function App() {
           <div className="mark" aria-hidden="true">忍</div>
           <div className="flex-1 min-w-0">
             <h1 className="text-lg font-bold tracking-tight leading-tight">Dicionário de Quadrinhos</h1>
-            <p className="lbl">The Old Shinobi · EN → PT-BR{all.length > 0 && ` · ${all.length} termos · ${allCats.length} categorias`}</p>
+            <p className="lbl">The Old Shinobi · EN → PT-BR{all.length > 0 && ` · ${all.length} termos`}</p>
           </div>
+          {pending > 0 && <button className="btn" onClick={() => setOrg(true)} title="Há editoras/categorias fora da lista fixa">⚠ Organizar ({pending})</button>}
           <button className="btn btn-red" onClick={() => setDlg({})}>+ Novo termo</button>
         </div>
       </header>
@@ -325,24 +576,26 @@ export default function App() {
             {filtered && <button className="btn" onClick={clear}>Limpar</button>}
           </div>
           <div className="flex flex-wrap gap-1" role="group" aria-label="Editora">
-            {GROUPS.map(([v, l]) => {
-              const c = GROUP_COLOR[v], on = group === v;
-              if (!c) return <button key={v} className={`btn ${on ? "on" : ""}`} onClick={() => setGroup(v)}>{l} · {counts.g[v] ?? 0}</button>;
+            <button className={`btn ${!group ? "on" : ""}`} onClick={() => setGroup("")}>Todas · {counts.g[""] ?? 0}</button>
+            {PUBS.map((p) => {
+              const c = PUB_COLOR[p], on = group === p;
               return (
-                <button key={v} className="btn btn-pub" aria-pressed={on} style={on ? { color: c, borderColor: c, background: c + "1f" } : { borderColor: c + "40" }} onClick={() => setGroup(on ? "" : v)}>
-                  <i style={{ background: c }} />{l} · {counts.g[v] ?? 0}
+                <button key={p} className="btn btn-pub" aria-pressed={on} style={on ? { color: c, borderColor: c, background: c + "1f" } : { borderColor: c + "40" }} onClick={() => setGroup(on ? "" : p)}>
+                  <i style={{ background: c }} />{p} · {counts.g[p] ?? 0}
                 </button>
               );
             })}
           </div>
-          {allCats.length > 0 && (
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Categoria">
-              {allCats.map((c) => {
-                const on = category === c, n = counts.c[c] || 0;
-                return <button key={c} className="tag tag-btn" disabled={!n && !on} style={on ? { background: catColor(c), borderColor: catColor(c), color: "#0b0b0c" } : tint(catColor(c))} onClick={() => setCategory(on ? "" : c)}>{c} · {n}</button>;
-              })}
-            </div>
-          )}
+          <div className="flex flex-wrap gap-1.5 items-center" role="group" aria-label="Categoria">
+            {CAT_NAMES.map((c) => {
+              const on = category === c, n = counts.c[c] || 0;
+              return <button key={c} className="tag tag-btn" disabled={!n && !on} title={CAT_DESC[c]} style={on ? { background: catColor(c), borderColor: catColor(c), color: "#0b0b0c" } : tint(catColor(c))} onClick={() => setCategory(on ? "" : c)}>{c} · {n}</button>;
+            })}
+            {(counts.c.__none > 0 || category === "__none") && (
+              <button className="tag tag-btn tag-dash" style={category === "__none" ? { background: "#9ca3af", color: "#0b0b0c" } : undefined} onClick={() => setCategory(category === "__none" ? "" : "__none")}>A organizar · {counts.c.__none || 0}</button>
+            )}
+            <button className="btn btn-sm" onClick={() => setGuide(true)} title="O que cada categoria engloba">? guia</button>
+          </div>
           <div className="flex flex-wrap gap-1" role="group" aria-label="Letra inicial">
             <button className={`btn letter ${!letter ? "on" : ""}`} style={{ padding: ".35rem .6rem" }} onClick={() => setLetter("")}>A–Z</button>
             {alphabet.map((l) => (
@@ -361,7 +614,7 @@ export default function App() {
         )}
 
         <div className="grid gap-3 md:grid-cols-2">
-          {list.slice(0, shown).map((t) => <EntryCard key={t.id} t={t} onEdit={(x, addId) => setDlg({ entry: x, addId })} onHistory={setHist} />)}
+          {list.slice(0, shown).map((t) => <EntryCard key={t.id} t={t} dups={termCount[norm(t.english_term)] - 1} onEdit={(x, addId) => setDlg({ entry: x, addId })} onHistory={setHist} onMerge={setMrg} />)}
         </div>
 
         {!loading && !error && list.length === 0 && (
@@ -380,8 +633,11 @@ export default function App() {
         )}
       </main>
 
-      {dlg && <EntryDialog entry={dlg.entry} prefill={dlg.prefill} addId={dlg.addId} lists={lists} onClose={() => setDlg(null)} onSaved={() => fetchAll()} />}
+      {dlg && <EntryDialog entry={dlg.entry} prefill={dlg.prefill} addId={dlg.addId} lists={unis} onClose={() => setDlg(null)} onSaved={() => fetchAll()} />}
       {hist && <HistoryDialog entry={hist} onClose={() => setHist(null)} />}
+      {guide && <GuideDialog onClose={() => setGuide(false)} />}
+      {mrg && <MergeDialog target={mrg} all={all} onClose={() => setMrg(null)} onDone={() => fetchAll()} />}
+      {org && <OrganizeDialog all={all} onClose={() => setOrg(false)} onDone={() => fetchAll()} />}
     </div>
   );
 }

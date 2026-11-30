@@ -43,3 +43,18 @@ textarea.input{resize:vertical;min-height:4.5rem}
 
 .btn-pub{display:inline-flex;align-items:center;gap:.4rem}.btn-pub i{width:7px;height:7px;border-radius:50%;display:inline-block}.btn-pub:hover:not(:disabled){background:var(--panel2)}
 .chip-add{cursor:pointer;background:transparent;border-style:dashed;padding:.15rem .6rem;line-height:1.2}.chip-add:hover{color:var(--txt);border-color:var(--red)}
+
+.btn.star{padding:.5rem .65rem;font-size:14px;color:#6b6b72;line-height:1}
+.btn.on-star{color:#0b0b0c;background:#facc15;border-color:#facc15}
+.idrow{font-size:.85rem;display:flex;gap:.4rem;align-items:baseline;color:var(--txt)}
+.idrow .idstar{width:.9rem;text-align:center;color:#5a5a60}
+.idrow.cur{color:#facc15;font-weight:600}.idrow.cur .idstar{color:#facc15}
+.tag-dash{border-style:dashed;color:var(--mut);border-color:#5a5a60;background:transparent}
+
+.tabs{display:flex;gap:.25rem;overflow-x:auto;padding-bottom:.25rem;border-bottom:1px solid var(--line)}
+.itab{flex:none;font-size:12px;padding:.25rem .65rem;border:1px solid var(--line);border-bottom:none;background:transparent;color:var(--mut);cursor:pointer;white-space:nowrap;border-radius:2px 2px 0 0}
+.itab:hover{color:var(--txt)}
+.itab.on{color:var(--txt);background:var(--panel2);border-color:var(--red)}
+.itab-add{border-style:dashed}
+.st{color:#facc15}
+.ipanel{background:var(--panel2);padding:.6rem .75rem;border:1px solid var(--line);border-top:none}
