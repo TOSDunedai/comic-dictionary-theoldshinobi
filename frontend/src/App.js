@@ -537,7 +537,7 @@ export default function App() {
   useEffect(() => setShown(SHOWN), [q, group, category, letter]);
 
   const f = { q: norm(q), group, category, letter };
-  const list = useMemo(() => all.filter((e) => match(e, f)), [all, q, group, category, letter]); // eslint-disable-line react-hooks/exhaustive-deps
+  const list = useMemo(() => all.filter((e) => match(e, f)), [all, q, group, category, letter]);
   const counts = useMemo(() => {
     const g = {}, c = {}, l = {};
     ["", ...PUBS].forEach((v) => { g[v] = all.filter((e) => match(e, { ...f, group: v })).length; });
@@ -546,7 +546,7 @@ export default function App() {
       if (match(e, { ...f, letter: "" })) { const x = letterOf(e.english_term); l[x] = (l[x] || 0) + 1; }
     });
     return { g, c, l };
-  }, [all, q, group, category, letter]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [all, q, group, category, letter]);
 
   const pending = useMemo(() => all.filter((e) => !PUBS.includes(e.publisher) || !CAT_NAMES.includes(e.category)).length, [all]);
   const termCount = useMemo(() => { const m = {}; all.forEach((e) => { const k = norm(e.english_term); m[k] = (m[k] || 0) + 1; }); return m; }, [all]);
