@@ -86,7 +86,6 @@ yarn start
 MONGO_URL=mongodb://localhost:27017
 DB_NAME=comic_dictionary
 CORS_ORIGINS=*
-NOTION_TOKEN=seu_token_notion_opcional
 ```
 
 #### Frontend (.env)
@@ -198,10 +197,6 @@ Universo: Marvel Universe
 - `GET /api/dictionary/stats/publishers` - Listar editoras
 - `GET /api/dictionary/stats/overview` - Estatísticas gerais
 
-### Integração Notion
-- `GET /api/notion/databases` - Listar bancos Notion
-- `POST /api/notion/sync-from/{db_id}` - Importar do Notion
-- `POST /api/notion/sync-to/{db_id}` - Exportar para Notion
 
 ## 🎨 Design e Branding
 
@@ -243,7 +238,6 @@ Para contribuir com o projeto:
 - ✅ Busca em inglês/português
 - ✅ Sistema de abas por editora
 - ✅ Histórico colaborativo
-- ✅ Integração Notion preparada
 
 ## 📄 Licença
 

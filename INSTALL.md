@@ -62,7 +62,6 @@ npm start
 MONGO_URL=mongodb://localhost:27017
 DB_NAME=comic_dictionary
 CORS_ORIGINS=*
-NOTION_TOKEN=seu_token_notion_opcional
 ```
 
 #### Frontend (.env)
