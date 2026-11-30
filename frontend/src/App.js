@@ -23,6 +23,7 @@ const hash = (s) => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7)
 const catColor = (c) => { const n = norm(c); const k = CAT_KEYS.find(([p]) => n.includes(p)); return PAL[k ? k[1] : hash(n) % PAL.length]; };
 const PUB_KEYS = [[/marvel/, "#ef5350"], [/(^|\W)dc(\W|$)/, "#4c8dff"], [/image/, "#f5a524"], [/dark horse/, "#2dd4bf"], [/idw/, "#a78bfa"], [/vertigo/, "#d46bd0"], [/wildstorm/, "#38bdf8"], [/manga/, "#fb7185"], [/brasil/, "#4ade80"]];
 const pubColor = (p) => { const n = norm(p); const k = PUB_KEYS.find(([r]) => r.test(n)); return k ? k[1] : "#9ca3af"; };
+const GROUP_COLOR = { marvel: "#ef5350", dc: "#4c8dff", others: "#9ca3af" };
 const tint = (c) => ({ color: c, borderColor: c + "66", background: c + "14" });
 
 const inGroup = (p, g) => {
@@ -68,11 +69,12 @@ const Field = ({ label, hint, className = "", children }) => (
   </label>
 );
 
-function EntryDialog({ entry, prefill, lists, onClose, onSaved }) {
+function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
   const edit = !!entry?.id;
   const src = entry || prefill || {};
   const [f, setF] = useState(() => Object.fromEntries(Object.keys(EMPTY).map((k) => [k, src[k] || ""])));
-  const [ids, setIds] = useState(() => { const a = splitIds(src.secret_identity); return a.length ? a : [""]; });
+  const [ids, setIds] = useState(() => { const a = splitIds(src.secret_identity); return addId ? [...a, ""] : a.length ? a : [""]; });
+  const [focusIdx, setFocusIdx] = useState(addId ? ids.length - 1 : -1);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const set = (k) => (e) => setF((p) => ({ ...p, [k]: e.target.value }));
@@ -103,7 +105,7 @@ function EntryDialog({ entry, prefill, lists, onClose, onSaved }) {
           {err && <div className="alert" role="alert">{err}</div>}
           <section className="grid md:grid-cols-2 gap-4">
             <Field label="Termo em inglês *" hint="Como aparece no original">
-              <input autoFocus className="input" value={f.english_term} onChange={set("english_term")} placeholder="Ant-Man" />
+              <input autoFocus={!addId} className="input" value={f.english_term} onChange={set("english_term")} placeholder="Ant-Man" />
             </Field>
             <Field label="Tradução em português *" hint="Como deve aparecer na HQ">
               <input className="input" value={f.portuguese_translation} onChange={set("portuguese_translation")} placeholder="Homem-Formiga" />
@@ -136,12 +138,12 @@ function EntryDialog({ entry, prefill, lists, onClose, onSaved }) {
                 <div className="space-y-2">
                   {ids.map((v, i) => (
                     <div key={i} className="flex gap-2">
-                      <input className="input" value={v} placeholder={i === 0 ? "Hank Pym" : "Scott Lang"} onChange={(e) => setIds((p) => p.map((x, j) => (j === i ? e.target.value : x)))} />
+                      <input autoFocus={focusIdx === i} className="input" value={v} placeholder={i === 0 ? "Hank Pym" : "Scott Lang"} onChange={(e) => setIds((p) => p.map((x, j) => (j === i ? e.target.value : x)))} />
                       {ids.length > 1 && <button type="button" className="btn" aria-label="Remover identidade" onClick={() => setIds((p) => p.filter((_, j) => j !== i))}>×</button>}
                     </div>
                   ))}
                 </div>
-                <button type="button" className="btn mt-2" onClick={() => setIds((p) => [...p, ""])}>+ Adicionar identidade</button>
+                <button type="button" className="btn mt-2" onClick={() => { setFocusIdx(ids.length); setIds((p) => [...p, ""]); }}>+ Adicionar identidade</button>
                 <span className="block text-xs t-mut mt-1">Várias identidades ficam no mesmo termo (ex.: Hank Pym, Scott Lang, Eric O’Grady).</span>
               </div>
               <Field label="Versão" hint="Ex.: Primeira encarnação, Ultimate, Anos 90">
@@ -220,9 +222,10 @@ function EntryCard({ t, onEdit, onHistory }) {
         {t.category && <span className="tag" style={tint(catColor(t.category))}>{t.category}</span>}
         {t.comic_universe && <span className="chip">{t.comic_universe}</span>}
       </div>
-      {(ids.length > 0 || t.character_version) && (
+      {(ids.length > 0 || t.character_version || norm(t.category).includes("person")) && (
         <div className="flex flex-wrap items-center gap-1.5 mt-2">
           {ids.map((i) => <span key={i} className="chip chip-id">{i}</span>)}
+          {(ids.length > 0 || norm(t.category).includes("person")) && <button type="button" className="chip chip-add" title="Adicionar outra identidade secreta" aria-label="Adicionar identidade secreta" onClick={() => onEdit(t, true)}>+</button>}
           {t.character_version && <span className="text-xs t-mut">{t.character_version}</span>}
         </div>
       )}
@@ -322,7 +325,15 @@ export default function App() {
             {filtered && <button className="btn" onClick={clear}>Limpar</button>}
           </div>
           <div className="flex flex-wrap gap-1" role="group" aria-label="Editora">
-            {GROUPS.map(([v, l]) => <button key={v} className={`btn ${group === v ? "on" : ""}`} onClick={() => setGroup(v)}>{l} · {counts.g[v] ?? 0}</button>)}
+            {GROUPS.map(([v, l]) => {
+              const c = GROUP_COLOR[v], on = group === v;
+              if (!c) return <button key={v} className={`btn ${on ? "on" : ""}`} onClick={() => setGroup(v)}>{l} · {counts.g[v] ?? 0}</button>;
+              return (
+                <button key={v} className="btn btn-pub" aria-pressed={on} style={on ? { color: c, borderColor: c, background: c + "1f" } : { borderColor: c + "40" }} onClick={() => setGroup(on ? "" : v)}>
+                  <i style={{ background: c }} />{l} · {counts.g[v] ?? 0}
+                </button>
+              );
+            })}
           </div>
           {allCats.length > 0 && (
             <div className="flex flex-wrap gap-1.5" role="group" aria-label="Categoria">
@@ -350,7 +361,7 @@ export default function App() {
         )}
 
         <div className="grid gap-3 md:grid-cols-2">
-          {list.slice(0, shown).map((t) => <EntryCard key={t.id} t={t} onEdit={(x) => setDlg({ entry: x })} onHistory={setHist} />)}
+          {list.slice(0, shown).map((t) => <EntryCard key={t.id} t={t} onEdit={(x, addId) => setDlg({ entry: x, addId })} onHistory={setHist} />)}
         </div>
 
         {!loading && !error && list.length === 0 && (
@@ -369,7 +380,7 @@ export default function App() {
         )}
       </main>
 
-      {dlg && <EntryDialog entry={dlg.entry} prefill={dlg.prefill} lists={lists} onClose={() => setDlg(null)} onSaved={() => fetchAll()} />}
+      {dlg && <EntryDialog entry={dlg.entry} prefill={dlg.prefill} addId={dlg.addId} lists={lists} onClose={() => setDlg(null)} onSaved={() => fetchAll()} />}
       {hist && <HistoryDialog entry={hist} onClose={() => setHist(null)} />}
     </div>
   );
