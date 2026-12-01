@@ -215,6 +215,22 @@ async def create_entry(entry: DictionaryEntryCreate):
             raise e
         raise HTTPException(status_code=500, detail=str(e))
 
+@api_router.get("/dictionary/export")
+async def export_dictionary():
+    """Glossário compacto para o Google Docs / TyperR: só o necessário para avisar e consultar termos."""
+    cur = db.dictionary_entries.find(ND, {"_id": 0}).collation(COLLATION).sort("english_term", 1)
+    out, latest = [], ""
+    async for r in cur:
+        ids = [{"n": i["name"], "v": i.get("version"), "c": bool(i.get("current"))} for i in (r.get("identities") or [])]
+        if not ids and r.get("secret_identity"):
+            names = [n for n in re.split(r"\s*/\s*", r["secret_identity"]) if n]
+            ids = [{"n": n, "v": (r.get("character_version") if k == 0 else None), "c": False} for k, n in enumerate(names)]
+        latest = max(latest, str(r.get("updated_at") or ""))
+        out.append({"e": r["english_term"], "p": r["portuguese_translation"], "pub": r.get("publisher"),
+                    "cat": r.get("category"), "uni": r.get("comic_universe"),
+                    "def": (r.get("definition") or "")[:140] or None, "ids": ids})
+    return {"version": f"{latest}#{len(out)}", "count": len(out), "entries": out}
+
 @api_router.post("/dictionary/remap")
 async def remap_values(req: RemapRequest):
     """Troca em lote um valor antigo de editora/categoria por um valor da lista fixa (registra no histórico)."""
