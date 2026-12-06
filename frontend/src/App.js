@@ -35,6 +35,48 @@ const uniq = (a) => [...new Set(a.filter(Boolean))].sort((x, y) => x.localeCompa
 const tint = (c) => ({ color: c, borderColor: c + "66", background: c + "14" });
 const blankId = () => ({ name: "", version: "", current: false, definition: "", open: false });
 
+// autor (nome livre, lembrado neste navegador) para o histórico
+const getAuthor = () => { try { return localStorage.getItem("autor") || ""; } catch (e) { return ""; } };
+const saveAuthor = (a) => { try { localStorage.setItem("autor", a); } catch (e) { /* sem armazenamento */ } };
+const askAuthor = () => {
+  let a = getAuthor();
+  if (!a) { a = (window.prompt("Seu nome (aparece no histórico das alterações):") || "").trim(); if (a) saveAuthor(a); }
+  return a;
+};
+
+// painel de qualidade: pontos da base que merecem atenção
+const computeQuality = (all) => {
+  const g = {};
+  all.forEach((e) => { const k = norm(e.english_term) + "|" + e._pub; (g[k] = g[k] || []).push(e); });
+  const dups = Object.values(g).filter((x) => x.length > 1).map((items) => ({ items, diffPT: uniq(items.map((x) => x.portuguese_translation)).length > 1 }));
+  const semCat = all.filter((e) => !e._cat);
+  const semPub = all.filter((e) => !e._pub);
+  const semId = all.filter((e) => e._cat === "Personagens" && e._ids.length === 0);
+  const semDef = all.filter((e) => !e.definition && !e._ids.some((i) => i.definition));
+  return { dups, semCat, semPub, semId, semDef, total: dups.length + semCat.length + semPub.length + semId.length };
+};
+
+// exportação
+const csvCell = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
+const toCsv = (all) => {
+  const head = ["Termo (EN)", "Tradução (PT)", "Editora", "Categoria", "Universo", "Identidades", "Detalhes das identidades", "Definição", "Exemplos", "Versão", "Atualizado em"];
+  const rows = all.map((e) => [
+    e.english_term, e.portuguese_translation, e.publisher, e.category, e.comic_universe,
+    e._ids.map((i) => `${i.current ? "★ " : ""}${i.name}${i.version ? " → " + i.version : ""}`).join(" | "),
+    e._ids.filter((i) => i.definition).map((i) => `${i.name}: ${i.definition}`).join(" | "),
+    e.definition, e.examples, e.version || 1, e.updated_at ? fmt(e.updated_at) : "",
+  ]);
+  return "\ufeff" + [head, ...rows].map((r) => r.map(csvCell).join(";")).join("\r\n");
+};
+const baixar = (nome, texto, tipo) => {
+  const url = URL.createObjectURL(new Blob([texto], { type: tipo }));
+  const a = document.createElement("a");
+  a.href = url; a.download = nome;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+const hoje = () => new Date().toISOString().slice(0, 10);
+
 // valores antigos -> sugestão da lista fixa ("" = não dá para decidir sozinho)
 const PUB_RULES = [[/marvel/, "Marvel"], [/(^|\W)(dc|vertigo|wildstorm)(\W|$)/, "DC"], [/image/, "Image"], [/boom/, "Boom Studios"], [/dark horse/, "Dark Horse"]];
 const suggestPub = (p) => { if (!p) return ""; if (PUBS.includes(p)) return p; const r = PUB_RULES.find(([x]) => x.test(norm(p))); return r ? r[1] : "Outros"; };
@@ -114,6 +156,7 @@ function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
   const [f, setF] = useState(() => ({ ...Object.fromEntries(FIELDS.map((k) => [k, src[k] || ""])), category: suggestCat(src.category), publisher: suggestPub(src.publisher) }));
   const [ids, setIds] = useState(() => { const a = getIds(src); const rows = a.length ? a.map((r) => ({ ...r, open: !!r.definition })) : [blankId()]; return addId ? [...rows, blankId()] : rows; });
   const [focusIdx] = useState(addId ? ids.length - 1 : -1);
+  const [author, setAuthor] = useState(getAuthor);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const set = (k) => (e) => setF((p) => ({ ...p, [k]: e.target.value }));
@@ -134,6 +177,8 @@ function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
     body.identities = rows.length ? rows : null;
     body.secret_identity = rows.map((r) => r.name).join(" / ") || null;
     body.character_version = rows.length ? null : src.character_version || null;
+    saveAuthor(author.trim());
+    if (author.trim()) body.author = author.trim();
     try {
       if (edit) await axios.put(`${API}/dictionary/${entry.id}`, body);
       else await axios.post(`${API}/dictionary`, body);
@@ -211,7 +256,8 @@ function EntryDialog({ entry, prefill, addId, lists, onClose, onSaved }) {
             <Field label="Exemplos de uso"><textarea className="input" value={f.examples} onChange={set("examples")} rows={2} /></Field>
           </section>
         </div>
-        <div className="flex justify-end gap-2 px-5 py-3 border-t-line">
+        <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-3 border-t-line">
+          <input className="input mr-auto" style={{ maxWidth: "15rem" }} value={author} onChange={(e) => setAuthor(e.target.value)} placeholder="Seu nome (vai para o histórico)" aria-label="Seu nome" />
           <button type="button" className="btn" onClick={onClose}>Cancelar</button>
           <button className="btn btn-red" disabled={busy}>{busy ? "Salvando…" : edit ? "Salvar alterações" : "Adicionar termo"}</button>
         </div>
@@ -299,21 +345,45 @@ function OrganizeDialog({ all, onClose, onDone }) {
   );
 }
 
-function HistoryDialog({ entry, onClose }) {
+const RESTORABLE = ["english_term", "portuguese_translation", "category", "publisher", "comic_universe", "definition", "examples", "character_version"];
+
+function HistoryDialog({ entry, onClose, onRestored }) {
   const [h, setH] = useState(null);
+  const [tick, setTick] = useState(0);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     axios.get(`${API}/dictionary/${entry.id}/history`).then((r) => setH(r.data.history || [])).catch(() => setH([]));
-  }, [entry.id]);
-  const ACT = { created: "Criado", updated: "Alterado", deleted: "Excluído" };
+  }, [entry.id, tick]);
+  const ACT = { created: "Criado", updated: "Alterado", deleted: "Excluído", restored: "Restaurado" };
+  const canRestore = (x) => x.action === "updated" && (RESTORABLE.includes(x.field) || (x.field === "identities" && "old_raw" in x));
+
+  const restore = async (x) => {
+    if (!window.confirm(`Voltar “${LABELS[x.field] || x.field}” para o valor anterior?\n\n${x.old_value == null ? "(vazio)" : x.old_value}`)) return;
+    setBusy(true);
+    setMsg("");
+    const body = x.field === "identities" ? { identities: x.old_raw } : { [x.field]: x.old_value };
+    const a = askAuthor();
+    if (a) body.author = a;
+    try {
+      await axios.put(`${API}/dictionary/${entry.id}`, body);
+      setMsg("Valor restaurado. A restauração também fica registrada no histórico.");
+      setTick((t) => t + 1);
+      onRestored();
+    } catch (ex) { setMsg(errMsg(ex, "Não foi possível restaurar.")); }
+    setBusy(false);
+  };
+
   return (
     <Modal title={`Histórico · ${entry.english_term}`} onClose={onClose}>
       <div className="p-5 space-y-4 max-h-[70vh] overflow-y-auto">
+        {msg && <div className="alert" role="status">{msg}</div>}
         {h === null ? <p className="t-mut text-sm">Carregando…</p> : h.length === 0 ? <p className="t-mut text-sm">Sem histórico.</p> :
           [...h].reverse().map((x, i) => (
             <div key={i} className="hist">
               <div className="flex flex-wrap gap-x-3 items-baseline">
                 <b className="text-sm">{ACT[x.action] || x.action}{x.field && ` · ${LABELS[x.field] || x.field}`}</b>
-                <span className="lbl">{fmt(x.timestamp)}</span>
+                <span className="lbl">{fmt(x.timestamp)}{x.author ? ` · ${x.author}` : ""}</span>
               </div>
               {x.action === "updated" && (
                 <div className="mt-1 text-sm space-y-1">
@@ -321,6 +391,7 @@ function HistoryDialog({ entry, onClose }) {
                   <div className="diff-new">+ {x.new_value ?? "(vazio)"}</div>
                 </div>
               )}
+              {canRestore(x) && <button className="btn btn-sm mt-1" disabled={busy} onClick={() => restore(x)}>↶ Restaurar valor anterior</button>}
             </div>
           ))}
       </div>
@@ -332,7 +403,7 @@ function MergeDialog({ target, all, onClose, onDone }) {
   const key = norm(target.english_term);
   const [base, setBase] = useState(target);
   const [srcs, setSrcs] = useState(() => all.filter((e) => e.id !== target.id && norm(e.english_term) === key));
-  const [off, setOff] = useState({});
+  const [off, setOff] = useState(() => Object.fromEntries(all.filter((e) => e.id !== target.id && norm(e.english_term) === key && e._pub !== target._pub).map((e) => [e.id, true])));
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -357,12 +428,14 @@ function MergeDialog({ target, all, onClose, onDone }) {
       comic_universe: pick("comic_universe"), definition: pick("definition"), examples: pick("examples"),
       identities: rows.length ? rows : null, secret_identity: rows.map((r) => r.name).join(" / ") || null, character_version: null,
     };
+    const autor = askAuthor();
+    if (autor) body.author = autor;
     try { await axios.put(`${API}/dictionary/${base.id}`, body); }
     catch (ex) { setMsg(errMsg(ex, "Não foi possível atualizar o termo principal.")); setBusy(false); return; }
     // guarda o resultado já gravado: se algum DELETE falhar, uma nova tentativa parte daqui (não perde nada)
     setBase({ ...base, ...body, _ids: ids });
     const failed = [];
-    for (const x of chosen) { try { await axios.delete(`${API}/dictionary/${x.id}`); } catch { failed.push(x); } }
+    for (const x of chosen) { try { await axios.delete(`${API}/dictionary/${x.id}`, { params: { author: autor || undefined } }); } catch { failed.push(x); } }
     onDone();
     if (failed.length) { setSrcs(failed); setOff({}); setMsg(`Identidades unidas, mas ${failed.length} termo(s) não puderam ser removidos. Clique em Mesclar de novo.`); setBusy(false); }
     else onClose();
@@ -420,6 +493,133 @@ function MergeDialog({ target, all, onClose, onDone }) {
       <div className="flex justify-end gap-2 px-5 py-3 border-t-line">
         <button className="btn" onClick={onClose}>Cancelar</button>
         <button className="btn btn-red" disabled={busy || chosen.length === 0} onClick={run}>{busy ? "Mesclando…" : `Mesclar ${chosen.length} termo(s)`}</button>
+      </div>
+    </Modal>
+  );
+}
+
+const Linha = ({ e, onEdit }) => (
+  <div className="flex flex-wrap items-center gap-2 py-1.5 border-b-line">
+    <span className="text-sm flex-1 min-w-0 break-words"><b>{e.english_term}</b> <span className="t-mut">→</span> {e.portuguese_translation} <span className="t-mut text-xs">{[e._pub, e.category].filter(Boolean).join(" · ")}</span></span>
+    <button className="btn btn-sm" onClick={() => onEdit(e)}>Editar</button>
+  </div>
+);
+const Bloco = ({ titulo, n, aberto, children }) => (
+  <details className="panel p-3" open={aberto}>
+    <summary className="cursor-pointer text-sm"><b>{titulo}</b> <span className={n ? "t-red" : "t-mut"}>{n ? `(${n})` : "✓"}</span></summary>
+    {n > 0 && <div className="mt-2 max-h-72 overflow-y-auto">{children}</div>}
+  </details>
+);
+
+function TrashTab({ onChanged }) {
+  const [rows, setRows] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => axios.get(`${API}/dictionary/trash`).then((r) => setRows(r.data)).catch(() => setRows([])), []);
+  useEffect(() => { load(); }, [load]);
+  const restore = async (e) => {
+    setBusy(true);
+    setMsg("");
+    const a = askAuthor();
+    try {
+      await axios.post(`${API}/dictionary/${e.id}/restore`, null, { params: { author: a || undefined } });
+      setMsg(`“${e.english_term}” restaurado.`);
+      await load();
+      onChanged();
+    } catch (ex) { setMsg(errMsg(ex, "Não foi possível restaurar.")); }
+    setBusy(false);
+  };
+  return (
+    <div className="space-y-2">
+      <p className="text-xs t-mut">Termos excluídos, inclusive os absorvidos por uma mesclagem. Restaurar devolve o termo à lista.</p>
+      {msg && <div className="alert" role="status">{msg}</div>}
+      {rows === null ? <p className="text-sm t-mut">Carregando…</p> : rows.length === 0 ? <p className="text-sm">Lixeira vazia ✓</p> : rows.map((e) => (
+        <div key={e.id} className="flex flex-wrap items-center gap-2 py-1.5 border-b-line">
+          <span className="text-sm flex-1 min-w-0 break-words">
+            <b>{e.english_term}</b> <span className="t-mut">→</span> {e.portuguese_translation}
+            <span className="block t-mut text-xs">{[e.publisher, getIds(e).map((i) => i.name).join(", "), e.deleted_at ? "excluído em " + fmt(e.deleted_at) : ""].filter(Boolean).join(" · ")}</span>
+          </span>
+          <button className="btn btn-sm" disabled={busy} onClick={() => restore(e)}>↶ Restaurar</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ExportTab({ all }) {
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  let last = 0;
+  try { last = Number(localStorage.getItem("ultimoBackup") || 0); } catch (e) { /* sem armazenamento */ }
+  const dias = last ? Math.floor((Date.now() - last) / 864e5) : null;
+  const json = async () => {
+    setBusy(true);
+    setMsg("");
+    try {
+      const { data } = await axios.get(`${API}/dictionary/backup`, { timeout: 60000 });
+      baixar(`dicionario-shinobi-${hoje()}.json`, JSON.stringify(data.entries, null, 1), "application/json");
+      try { localStorage.setItem("ultimoBackup", String(Date.now())); } catch (e) { /* sem armazenamento */ }
+      setMsg(`Backup salvo: ${data.count} termos, com histórico.`);
+    } catch { setMsg("Não foi possível gerar o backup agora. Se o servidor estava dormindo, tente de novo em 1 minuto."); }
+    setBusy(false);
+  };
+  const csv = () => { baixar(`dicionario-shinobi-${hoje()}.csv`, toCsv(all), "text/csv;charset=utf-8"); setMsg(`Planilha salva: ${all.length} termos.`); };
+  return (
+    <div className="space-y-4">
+      {msg && <div className="alert" role="status">{msg}</div>}
+      <div className="panel p-3 space-y-2">
+        <b className="text-sm">Backup completo (JSON)</b>
+        <p className="text-xs t-mut">Todos os termos ativos, com identidades, detalhes e histórico. Guarde em um lugar seguro: é a cópia que salva o trabalho se o banco for perdido (o plano gratuito do banco não faz backup sozinho). Para restaurar, o arquivo pode ser importado pelo MongoDB Compass.</p>
+        <p className="text-xs">{dias === null ? "Nenhum backup feito neste navegador ainda." : dias > 14 ? `⚠ Último backup neste navegador: há ${dias} dias.` : `Último backup neste navegador: há ${dias} dia(s).`}</p>
+        <button className="btn btn-red" disabled={busy} onClick={json}>{busy ? "Gerando…" : "Baixar backup (JSON)"}</button>
+      </div>
+      <div className="panel p-3 space-y-2">
+        <b className="text-sm">Planilha (CSV)</b>
+        <p className="text-xs t-mut">Uma linha por termo, para abrir no Excel ou Google Planilhas. Não inclui o histórico.</p>
+        <button className="btn" onClick={csv}>Baixar planilha (CSV)</button>
+      </div>
+    </div>
+  );
+}
+
+function ToolsDialog({ all, quality: Q, onClose, onEdit, onMerge, onOrganize, onChanged }) {
+  const [tab, setTab] = useState("qualidade");
+  const tabs = [["qualidade", `Qualidade${Q.total ? ` (${Q.total})` : ""}`], ["lixeira", "Lixeira"], ["exportar", "Exportar / backup"]];
+  return (
+    <Modal title="Ferramentas" onClose={onClose} wide>
+      <div className="px-5 pt-4 flex flex-wrap gap-1">
+        {tabs.map(([k, l]) => <button key={k} className={`btn ${tab === k ? "on" : ""}`} onClick={() => setTab(k)}>{l}</button>)}
+      </div>
+      <div className="p-5 space-y-3 max-h-[68vh] overflow-y-auto">
+        {tab === "qualidade" && (
+          <>
+            <p className="text-xs t-mut">Pontos da base que merecem atenção. Cada linha tem atalho para editar (ou mesclar, no caso de duplicados).</p>
+            <Bloco titulo="Possíveis duplicados" n={Q.dups.length} aberto={Q.dups.length > 0}>
+              {Q.dups.map((g) => (
+                <div key={g.items[0].id} className="py-2 border-b-line">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <b>{g.items[0].english_term}</b><span className="t-mut">×{g.items.length}</span>
+                    {g.diffPT && <span className="tag tag-dash">traduções diferentes</span>}
+                    <button className="btn btn-sm ml-auto" onClick={() => onMerge(g.items[0])}>⇄ Mesclar</button>
+                  </div>
+                  <div className="text-xs t-mut">{g.items.map((x) => x.portuguese_translation + (x._ids[0] ? ` (${x._ids[0].name})` : "")).join(" · ")}</div>
+                </div>
+              ))}
+            </Bloco>
+            <Bloco titulo="Sem categoria definida" n={Q.semCat.length}>
+              <div className="flex items-center gap-2 pb-2"><span className="text-xs t-mut">Inclui valores antigos fora da lista.</span><button className="btn btn-sm ml-auto" onClick={onOrganize}>Abrir Organizar</button></div>
+              {Q.semCat.map((e) => <Linha key={e.id} e={e} onEdit={onEdit} />)}
+            </Bloco>
+            <Bloco titulo="Sem editora" n={Q.semPub.length}>{Q.semPub.map((e) => <Linha key={e.id} e={e} onEdit={onEdit} />)}</Bloco>
+            <Bloco titulo="Personagens sem identidade" n={Q.semId.length}>{Q.semId.map((e) => <Linha key={e.id} e={e} onEdit={onEdit} />)}</Bloco>
+            <Bloco titulo="Sem definição" n={Q.semDef.length}>
+              {Q.semDef.slice(0, 100).map((e) => <Linha key={e.id} e={e} onEdit={onEdit} />)}
+              {Q.semDef.length > 100 && <p className="text-xs t-mut pt-2">Mostrando 100 de {Q.semDef.length}.</p>}
+            </Bloco>
+          </>
+        )}
+        {tab === "lixeira" && <TrashTab onChanged={onChanged} />}
+        {tab === "exportar" && <ExportTab all={all} />}
       </div>
     </Modal>
   );
@@ -498,6 +698,7 @@ export default function App() {
   const [hist, setHist] = useState(null);
   const [guide, setGuide] = useState(false);
   const [org, setOrg] = useState(false);
+  const [tools, setTools] = useState(false);
   const [mrg, setMrg] = useState(null);
   const alive = useRef(true);
 
@@ -549,6 +750,7 @@ export default function App() {
   }, [all, q, group, category, letter]);
 
   const pending = useMemo(() => all.filter((e) => !PUBS.includes(e.publisher) || !CAT_NAMES.includes(e.category)).length, [all]);
+  const quality = useMemo(() => computeQuality(all), [all]);
   const termCount = useMemo(() => { const m = {}; all.forEach((e) => { const k = norm(e.english_term); m[k] = (m[k] || 0) + 1; }); return m; }, [all]);
   const unis = useMemo(() => ({ unis: uniq(all.map((e) => e.comic_universe)) }), [all]);
   const filtered = q || group || category || letter;
@@ -565,6 +767,7 @@ export default function App() {
             <p className="lbl">The Old Shinobi · EN → PT-BR{all.length > 0 && ` · ${all.length} termos`}</p>
           </div>
           {pending > 0 && <button className="btn" onClick={() => setOrg(true)} title="Há editoras/categorias fora da lista fixa">⚠ Organizar ({pending})</button>}
+          <button className="btn" onClick={() => setTools(true)} title="Qualidade da base, lixeira e backup">Ferramentas{quality.total > 0 ? ` (${quality.total})` : ""}</button>
           <button className="btn btn-red" onClick={() => setDlg({})}>+ Novo termo</button>
         </div>
       </header>
@@ -633,8 +836,9 @@ export default function App() {
         )}
       </main>
 
+      {tools && <ToolsDialog all={all} quality={quality} onClose={() => setTools(false)} onEdit={(x) => setDlg({ entry: x })} onMerge={setMrg} onOrganize={() => setOrg(true)} onChanged={() => fetchAll()} />}
       {dlg && <EntryDialog entry={dlg.entry} prefill={dlg.prefill} addId={dlg.addId} lists={unis} onClose={() => setDlg(null)} onSaved={() => fetchAll()} />}
-      {hist && <HistoryDialog entry={hist} onClose={() => setHist(null)} />}
+      {hist && <HistoryDialog entry={hist} onClose={() => setHist(null)} onRestored={() => fetchAll()} />}
       {guide && <GuideDialog onClose={() => setGuide(false)} />}
       {mrg && <MergeDialog target={mrg} all={all} onClose={() => setMrg(null)} onDone={() => fetchAll()} />}
       {org && <OrganizeDialog all={all} onClose={() => setOrg(false)} onDone={() => fetchAll()} />}
