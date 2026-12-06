@@ -6,7 +6,7 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import Any, List, Optional
 import uuid
 from datetime import datetime, timezone, timedelta
 import re
@@ -44,7 +44,10 @@ class HistoryEntry(BaseModel):
     field: Optional[str] = None
     old_value: Optional[str] = None
     new_value: Optional[str] = None
-    action: str  # 'created', 'updated', 'deleted'
+    author: Optional[str] = None
+    old_raw: Optional[Any] = None   # só para 'identities' (permite restaurar)
+    new_raw: Optional[Any] = None
+    action: str  # 'created', 'updated', 'deleted', 'restored'
 
 class Identity(BaseModel):
     name: str
@@ -80,6 +83,7 @@ class DictionaryEntryCreate(BaseModel):
     identities: Optional[List[Identity]] = None
     definition: Optional[str] = None
     examples: Optional[str] = None
+    author: Optional[str] = None
 
 class DictionaryEntryUpdate(BaseModel):
     english_term: Optional[str] = None
@@ -92,6 +96,7 @@ class DictionaryEntryUpdate(BaseModel):
     identities: Optional[List[Identity]] = None
     definition: Optional[str] = None
     examples: Optional[str] = None
+    author: Optional[str] = None
 
 class HistoryResponse(BaseModel):
     entry_id: str
@@ -105,15 +110,23 @@ class SearchResponse(BaseModel):
     per_page: int
 
 # Helper functions
-def create_history_entry(action: str, field: str = None, old_value: str = None, new_value: str = None):
-    """Create a history entry for tracking changes"""
-    return {
+def clean_author(a):
+    return a.strip()[:60] or None if isinstance(a, str) else None
+
+def create_history_entry(action: str, field: str = None, old_value: str = None, new_value: str = None, author: str = None, raw=None):
+    """Create a history entry for tracking changes (raw=(antigo, novo) guarda o valor estruturado das identidades)"""
+    h = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "field": field,
         "old_value": old_value,
         "new_value": new_value,
         "action": action
     }
+    if author:
+        h["author"] = author
+    if raw is not None:
+        h["old_raw"], h["new_raw"] = raw
+    return h
 
 def prepare_for_mongo(data):
     """Prepare data for MongoDB storage"""
@@ -193,13 +206,14 @@ async def create_entry(entry: DictionaryEntryCreate):
     """Create a new dictionary entry"""
     try:
         entry_dict = entry.dict()
+        author = clean_author(entry_dict.pop("author", None))
         check_fixed(entry_dict)
         entry_dict["identities"] = clean_identities(entry_dict.get("identities"))
         if entry_dict["identities"]:
             entry_dict["secret_identity"] = " / ".join(i["name"] for i in entry_dict["identities"])
 
         # Add initial history and version
-        entry_dict["history"] = [create_history_entry("created")]
+        entry_dict["history"] = [create_history_entry("created", author=author)]
         entry_dict["version"] = 1
         
         entry_obj = DictionaryEntry(**entry_dict)
@@ -215,21 +229,31 @@ async def create_entry(entry: DictionaryEntryCreate):
             raise e
         raise HTTPException(status_code=500, detail=str(e))
 
-@api_router.get("/dictionary/export")
-async def export_dictionary():
-    """Glossário compacto para o Google Docs / TyperR: só o necessário para avisar e consultar termos."""
-    cur = db.dictionary_entries.find(ND, {"_id": 0}).collation(COLLATION).sort("english_term", 1)
-    out, latest = [], ""
-    async for r in cur:
-        ids = [{"n": i["name"], "v": i.get("version"), "c": bool(i.get("current"))} for i in (r.get("identities") or [])]
-        if not ids and r.get("secret_identity"):
-            names = [n for n in re.split(r"\s*/\s*", r["secret_identity"]) if n]
-            ids = [{"n": n, "v": (r.get("character_version") if k == 0 else None), "c": False} for k, n in enumerate(names)]
-        latest = max(latest, str(r.get("updated_at") or ""))
-        out.append({"e": r["english_term"], "p": r["portuguese_translation"], "pub": r.get("publisher"),
-                    "cat": r.get("category"), "uni": r.get("comic_universe"),
-                    "def": (r.get("definition") or "")[:140] or None, "ids": ids})
-    return {"version": f"{latest}#{len(out)}", "count": len(out), "entries": out}
+@api_router.get("/dictionary/backup")
+async def backup_dictionary():
+    """Backup completo (termos ativos, com histórico) para download."""
+    rows = await db.dictionary_entries.find(ND, {"_id": 0}).collation(COLLATION).sort("english_term", 1).to_list(length=None)
+    return {"exported_at": datetime.now(timezone.utc).isoformat(), "count": len(rows), "entries": rows}
+
+@api_router.get("/dictionary/trash")
+async def list_trash():
+    """Termos excluídos (inclui os absorvidos em mesclagens), mais recentes primeiro."""
+    return await db.dictionary_entries.find({"is_deleted": True}, {"_id": 0, "history": 0}).sort("deleted_at", -1).limit(200).to_list(length=200)
+
+@api_router.post("/dictionary/{entry_id}/restore")
+async def restore_entry(entry_id: str, author: Optional[str] = Query(None)):
+    """Tira um termo da lixeira."""
+    doc = await db.dictionary_entries.find_one({"id": entry_id, "is_deleted": True})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Esse termo não está na lixeira")
+    if await find_duplicate(doc, exclude_id=entry_id):
+        raise HTTPException(status_code=400, detail="Já existe um termo ativo igual a este. Mescle ou altere o ativo antes de restaurar.")
+    await db.dictionary_entries.update_one(
+        {"id": entry_id},
+        {"$set": {"is_deleted": False, "updated_at": datetime.now(timezone.utc).isoformat()},
+         "$unset": {"deleted_at": ""}, "$inc": {"version": 1},
+         "$push": {"history": create_history_entry("restored", author=clean_author(author))}})
+    return {"message": "Termo restaurado"}
 
 @api_router.post("/dictionary/remap")
 async def remap_values(req: RemapRequest):
@@ -242,7 +266,7 @@ async def remap_values(req: RemapRequest):
         {**ND, req.field: match},
         {"$set": {req.field: req.new, "updated_at": datetime.now(timezone.utc).isoformat()},
          "$inc": {"version": 1},
-         "$push": {"history": create_history_entry("updated", field=req.field, old_value=req.old or None, new_value=req.new)}})
+         "$push": {"history": create_history_entry("updated", field=req.field, old_value=req.old or None, new_value=req.new, author="Organizar (em lote)")}})
     return {"updated": res.modified_count}
 
 async def _group_count(field, key):
@@ -394,6 +418,7 @@ async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate):
         
         # Prepare update data and track changes
         update_data = entry_update.dict(exclude_unset=True)
+        author = clean_author(update_data.pop("author", None))
         check_fixed(update_data, existing_entry)
         if "identities" in update_data:
             update_data["identities"] = clean_identities(update_data["identities"])
@@ -415,7 +440,9 @@ async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate):
                         action="updated",
                         field=field,
                         old_value=fmt_value(field, old_value),
-                        new_value=fmt_value(field, new_value)
+                        new_value=fmt_value(field, new_value),
+                        author=author,
+                        raw=(old_value, new_value) if field == "identities" else None
                     ))
             
             # Update timestamp and version
@@ -461,7 +488,7 @@ async def get_entry_history(entry_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @api_router.delete("/dictionary/{entry_id}")
-async def delete_entry(entry_id: str):
+async def delete_entry(entry_id: str, author: Optional[str] = Query(None)):
     """Delete a dictionary entry"""
     try:
         # Add deletion to history before deleting
@@ -470,7 +497,7 @@ async def delete_entry(entry_id: str):
             raise HTTPException(status_code=404, detail="Entry not found")
         
         # Update with deletion history
-        deletion_history = create_history_entry("deleted")
+        deletion_history = create_history_entry("deleted", author=clean_author(author))
         current_history = existing_entry.get("history", [])
         
         await db.dictionary_entries.update_one(
