@@ -155,7 +155,8 @@ async def find_duplicate(d, exclude_id=None):
         v = (d.get(k) or "").strip()
         q[k] = {"$regex": f"^{re.escape(v)}$", "$options": "i"} if v else {"$in": [None, ""]}
     if exclude_id:
-        q["id"] = {"$ne": exclude_id}
+        ids = [exclude_id] if isinstance(exclude_id, str) else list(exclude_id)
+        q["id"] = {"$nin": ids}
     return await db.dictionary_entries.find_one(q)
 
 DUP_MSG = "Já existe um termo '{}' com a mesma editora, universo, identidade e versão. Para criar outra versão, diferencie a identidade secreta ou a versão do personagem."
@@ -228,6 +229,28 @@ async def create_entry(entry: DictionaryEntryCreate):
         if isinstance(e, HTTPException):
             raise e
         raise HTTPException(status_code=500, detail=str(e))
+
+class MergeIgnoreReq(BaseModel):
+    key: str
+
+@api_router.get("/merge-ignores")
+async def list_merge_ignores():
+    """Sugestões de mesclagem que a equipe marcou como 'não é duplicado'."""
+    rows = await db.merge_ignores.find({}, {"_id": 0}).to_list(length=None)
+    return [r["key"] for r in rows]
+
+@api_router.post("/merge-ignores")
+async def add_merge_ignore(req: MergeIgnoreReq):
+    key = req.key.strip()[:3000]
+    if not key:
+        raise HTTPException(status_code=400, detail="Chave vazia")
+    await db.merge_ignores.update_one({"key": key}, {"$set": {"key": key, "ignored_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+    return {"ok": True}
+
+@api_router.delete("/merge-ignores")
+async def remove_merge_ignore(key: str = Query(...)):
+    await db.merge_ignores.delete_one({"key": key})
+    return {"ok": True}
 
 @api_router.get("/dictionary/backup")
 async def backup_dictionary():
@@ -408,7 +431,7 @@ async def get_entry(entry_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @api_router.put("/dictionary/{entry_id}", response_model=DictionaryEntry)
-async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate):
+async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate, ignore: Optional[str] = Query(None)):
     """Update a dictionary entry with history tracking"""
     try:
         # Check if entry exists
@@ -427,7 +450,9 @@ async def update_entry(entry_id: str, entry_update: DictionaryEntryUpdate):
             if req in update_data and not (update_data[req] or "").strip():
                 raise HTTPException(status_code=400, detail="Termo em inglês e tradução não podem ficar vazios")
         merged = {**existing_entry, **update_data}
-        if await find_duplicate(merged, exclude_id=entry_id):
+        # 'ignore' = ids dos termos que estão sendo absorvidos numa mesclagem (ainda ativos neste momento)
+        skip = [entry_id] + ([i for i in ignore.split(",") if i][:50] if isinstance(ignore, str) else [])
+        if await find_duplicate(merged, exclude_id=skip):
             raise HTTPException(status_code=400, detail=DUP_MSG.format(merged["english_term"]))
         history_entries = []
         
