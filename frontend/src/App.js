@@ -45,15 +45,18 @@ const askAuthor = () => {
 };
 
 // painel de qualidade: pontos da base que merecem atenção
-const computeQuality = (all) => {
-  const g = {};
+const dupKey = (items) => items.map((x) => x.id).sort().join("|");
+const computeQuality = (all, ignored = []) => {
+  const g = {}, ign = new Set(ignored);
   all.forEach((e) => { const k = norm(e.english_term) + "|" + e._pub; (g[k] = g[k] || []).push(e); });
-  const dups = Object.values(g).filter((x) => x.length > 1).map((items) => ({ items, diffPT: uniq(items.map((x) => x.portuguese_translation)).length > 1 }));
+  const grupos = Object.values(g).filter((x) => x.length > 1).map((items) => ({ items, key: dupKey(items), diffPT: uniq(items.map((x) => x.portuguese_translation)).length > 1 }));
+  const dups = grupos.filter((x) => !ign.has(x.key));
+  const dupsIgn = grupos.filter((x) => ign.has(x.key));
   const semCat = all.filter((e) => !e._cat);
   const semPub = all.filter((e) => !e._pub);
   const semId = all.filter((e) => e._cat === "Personagens" && e._ids.length === 0);
   const semDef = all.filter((e) => !e.definition && !e._ids.some((i) => i.definition));
-  return { dups, semCat, semPub, semId, semDef, total: dups.length + semCat.length + semPub.length + semId.length };
+  return { dups, dupsIgn, semCat, semPub, semId, semDef, total: dups.length + semCat.length + semPub.length + semId.length };
 };
 
 // exportação
@@ -430,7 +433,7 @@ function MergeDialog({ target, all, onClose, onDone }) {
     };
     const autor = askAuthor();
     if (autor) body.author = autor;
-    try { await axios.put(`${API}/dictionary/${base.id}`, body); }
+    try { await axios.put(`${API}/dictionary/${base.id}`, body, { params: { ignore: chosen.map((x) => x.id).join(",") } }); }
     catch (ex) { setMsg(errMsg(ex, "Não foi possível atualizar o termo principal.")); setBusy(false); return; }
     // guarda o resultado já gravado: se algum DELETE falhar, uma nova tentativa parte daqui (não perde nada)
     setBase({ ...base, ...body, _ids: ids });
@@ -582,8 +585,10 @@ function ExportTab({ all }) {
   );
 }
 
-function ToolsDialog({ all, quality: Q, onClose, onEdit, onMerge, onOrganize, onChanged }) {
+function ToolsDialog({ all, quality: Q, onClose, onEdit, onMerge, onOrganize, onChanged, onIgnore }) {
   const [tab, setTab] = useState("qualidade");
+  const [msg, setMsg] = useState("");
+  const ignorar = async (key, on) => { setMsg(""); const erro = await onIgnore(key, on); if (erro) setMsg(erro); };
   const tabs = [["qualidade", `Qualidade${Q.total ? ` (${Q.total})` : ""}`], ["lixeira", "Lixeira"], ["exportar", "Exportar / backup"]];
   return (
     <Modal title="Ferramentas" onClose={onClose} wide>
@@ -594,18 +599,32 @@ function ToolsDialog({ all, quality: Q, onClose, onEdit, onMerge, onOrganize, on
         {tab === "qualidade" && (
           <>
             <p className="text-xs t-mut">Pontos da base que merecem atenção. Cada linha tem atalho para editar (ou mesclar, no caso de duplicados).</p>
+            {msg && <div className="alert" role="alert">{msg}</div>}
             <Bloco titulo="Possíveis duplicados" n={Q.dups.length} aberto={Q.dups.length > 0}>
               {Q.dups.map((g) => (
                 <div key={g.items[0].id} className="py-2 border-b-line">
                   <div className="flex flex-wrap items-center gap-2">
                     <b>{g.items[0].english_term}</b><span className="t-mut">×{g.items.length}</span>
                     {g.diffPT && <span className="tag tag-dash">traduções diferentes</span>}
-                    <button className="btn btn-sm ml-auto" onClick={() => onMerge(g.items[0])}>⇄ Mesclar</button>
+                    <span className="ml-auto flex gap-1">
+                      <button className="btn btn-sm" onClick={() => ignorar(g.key, true)} title="Marcar como não duplicado: a sugestão some para toda a equipe">Não é duplicado</button>
+                      <button className="btn btn-sm" onClick={() => onMerge(g.items[0])}>⇄ Mesclar</button>
+                    </span>
                   </div>
                   <div className="text-xs t-mut">{g.items.map((x) => x.portuguese_translation + (x._ids[0] ? ` (${x._ids[0].name})` : "")).join(" · ")}</div>
                 </div>
               ))}
             </Bloco>
+            {Q.dupsIgn.length > 0 && (
+              <Bloco titulo="Sugestões ignoradas" n={Q.dupsIgn.length}>
+                {Q.dupsIgn.map((g) => (
+                  <div key={g.key} className="flex flex-wrap items-center gap-2 py-1.5 border-b-line">
+                    <span className="text-sm flex-1 min-w-0 break-words"><b>{g.items[0].english_term}</b> <span className="t-mut">×{g.items.length} · {g.items.map((x) => x.portuguese_translation).join(" · ")}</span></span>
+                    <button className="btn btn-sm" onClick={() => ignorar(g.key, false)}>Voltar a sugerir</button>
+                  </div>
+                ))}
+              </Bloco>
+            )}
             <Bloco titulo="Sem categoria definida" n={Q.semCat.length}>
               <div className="flex items-center gap-2 pb-2"><span className="text-xs t-mut">Inclui valores antigos fora da lista.</span><button className="btn btn-sm ml-auto" onClick={onOrganize}>Abrir Organizar</button></div>
               {Q.semCat.map((e) => <Linha key={e.id} e={e} onEdit={onEdit} />)}
@@ -699,6 +718,7 @@ export default function App() {
   const [guide, setGuide] = useState(false);
   const [org, setOrg] = useState(false);
   const [tools, setTools] = useState(false);
+  const [ignores, setIgnores] = useState([]);
   const [mrg, setMrg] = useState(null);
   const alive = useRef(true);
 
@@ -719,6 +739,7 @@ export default function App() {
       if (!alive.current) return;
       setAll(list.filter((e) => !e.is_deleted).map(decorate).sort((a, b) => a.english_term.localeCompare(b.english_term, "pt", { sensitivity: "base" })));
       setWaking(false);
+      axios.get(`${API}/merge-ignores`).then((r) => alive.current && setIgnores(r.data)).catch(() => { /* backend antigo: sem ignorados */ });
     } catch {
       if (!alive.current) return;
       if (attempt < 5) { // servidor free do Render pode levar ~1 min para acordar
@@ -750,8 +771,16 @@ export default function App() {
   }, [all, q, group, category, letter]);
 
   const pending = useMemo(() => all.filter((e) => !PUBS.includes(e.publisher) || !CAT_NAMES.includes(e.category)).length, [all]);
-  const quality = useMemo(() => computeQuality(all), [all]);
-  const termCount = useMemo(() => { const m = {}; all.forEach((e) => { const k = norm(e.english_term); m[k] = (m[k] || 0) + 1; }); return m; }, [all]);
+  const quality = useMemo(() => computeQuality(all, ignores), [all, ignores]);
+  const dupOf = useMemo(() => { const m = {}; quality.dups.forEach((g) => g.items.forEach((e) => { m[e.id] = g.items.length - 1; })); return m; }, [quality]);
+  const setIgnore = async (key, on) => {
+    try {
+      if (on) await axios.post(`${API}/merge-ignores`, { key });
+      else await axios.delete(`${API}/merge-ignores`, { params: { key } });
+      setIgnores((p) => (on ? [...p, key] : p.filter((k) => k !== key)));
+      return null;
+    } catch { return "Não foi possível salvar agora. Tente de novo em instantes."; }
+  };
   const unis = useMemo(() => ({ unis: uniq(all.map((e) => e.comic_universe)) }), [all]);
   const filtered = q || group || category || letter;
   const clear = () => { setQ(""); setGroup(""); setCategory(""); setLetter(""); };
@@ -817,7 +846,7 @@ export default function App() {
         )}
 
         <div className="grid gap-3 md:grid-cols-2">
-          {list.slice(0, shown).map((t) => <EntryCard key={t.id} t={t} dups={termCount[norm(t.english_term)] - 1} onEdit={(x, addId) => setDlg({ entry: x, addId })} onHistory={setHist} onMerge={setMrg} />)}
+          {list.slice(0, shown).map((t) => <EntryCard key={t.id} t={t} dups={dupOf[t.id] || 0} onEdit={(x, addId) => setDlg({ entry: x, addId })} onHistory={setHist} onMerge={setMrg} />)}
         </div>
 
         {!loading && !error && list.length === 0 && (
@@ -836,7 +865,7 @@ export default function App() {
         )}
       </main>
 
-      {tools && <ToolsDialog all={all} quality={quality} onClose={() => setTools(false)} onEdit={(x) => setDlg({ entry: x })} onMerge={setMrg} onOrganize={() => setOrg(true)} onChanged={() => fetchAll()} />}
+      {tools && <ToolsDialog all={all} quality={quality} onClose={() => setTools(false)} onEdit={(x) => setDlg({ entry: x })} onMerge={setMrg} onOrganize={() => setOrg(true)} onChanged={() => fetchAll()} onIgnore={setIgnore} />}
       {dlg && <EntryDialog entry={dlg.entry} prefill={dlg.prefill} addId={dlg.addId} lists={unis} onClose={() => setDlg(null)} onSaved={() => fetchAll()} />}
       {hist && <HistoryDialog entry={hist} onClose={() => setHist(null)} onRestored={() => fetchAll()} />}
       {guide && <GuideDialog onClose={() => setGuide(false)} />}
